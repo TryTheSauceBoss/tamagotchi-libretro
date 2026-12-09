@@ -8,13 +8,14 @@ picks the right emulator:
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
+| Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
-Not supported, because no working emulator exists for them yet: Connection
-V1-V6 (a different chip from the Tama-Go), iD/iDL, P's, 4U, m!x, Meets/On,
-Smart. The core tells you so if you
-load one.
+Not supported yet: iD/iDL, P's, 4U, m!x, Meets/On, Smart (colour models), and
+Connection versions other than V3 have not been tested (other 512 KB
+Connection dumps with the same chip may work). The core tells you if it can't
+run a ROM.
 
 ## Folder layout
 
@@ -31,6 +32,7 @@ RetroArch/
 └── saves/
     ├── <rom name>.tama                     (classic models)
     ├── <rom name>.tgo                      (Tama-Go, includes its EEPROM)
+    ├── <rom name>.cnv                      (Connection, includes its EEPROM)
     └── <rom name>.pdzsav                   (Paradise / My Lab)
 
 ROMs/Tamagotchi/                            (anywhere you like)
@@ -39,6 +41,7 @@ ROMs/Tamagotchi/                            (anywhere you like)
 ├── TamagotchiAngel.bin
 ├── tamamot.bin
 ├── tamago.bin
+├── Tamagotchi_v3_us_eu.bin
 ├── tamapix.zip                             (MAME-style zip works as is)
 ├── Tamagotchi_Paradise_Water.bin
 ├── Tamagotchi_Paradise_Water.bin.key       (optional, see below)
@@ -61,7 +64,7 @@ it, as if you put a fresh battery in.
 
 ## Controls
 
-| RetroPad | Classic | Paradise / My Lab |
+| RetroPad | Classic, Tama-Go, Connection | Paradise / My Lab |
 |---|---|---|
 | Y | A (left) | A (left) |
 | B | B (middle) | B (middle) |
@@ -71,13 +74,18 @@ it, as if you put a fresh battery in.
 
 ## Saves and time
 
-The pet is saved automatically: classic models and the Tama-Go once a minute
-and on exit, Paradise whenever the game writes its own save. RetroArch save
-states also work for classic models and the Tama-Go.
+The pet is saved automatically: classic models, the Tama-Go and the Connection
+once a minute and on exit, Paradise whenever the game writes its own save.
+RetroArch save states also work for classic models, the Tama-Go and the
+Connection.
+
+A fresh Connection starts like a toy with its tab just pulled: press B (middle)
+to set the date and time (A changes the value, B moves on), then the birthday,
+your user name and, after the egg hatches, the pet's name.
 
 Core option **Keep time running while closed** (on by default): when you come
 back, the time you were away is applied, like a real toy sitting on a shelf
-(capped at 7 days for classic models and the Tama-Go; a long absence takes a
+(capped at 7 days for classic models, the Tama-Go and the Connection; a long absence takes a
 little while to catch up, shown on screen). Turn it off if you want time to stop
 when RetroArch is closed.
 
@@ -91,8 +99,9 @@ GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
 
 - TamaLIB, Copyright (C) 2021 Jean-Christophe Rona, GPLv2 or later (`deps/tamalib`)
 - Capybara, Copyright (C) 2026 infinition, GPLv3 (`third_party/capybara`, unmodified)
-- 6502 CPU and Tama-Go hardware model (`src/m6502.c`, `src/tamago.c`): written
-  for this core, GPLv3. The 6502 passes Klaus Dormann's functional test. The
+- 6502 CPU, Tama-Go and Connection hardware models (`src/m6502.c`,
+  `src/tamago.c`, `src/conn.c`): written for this core, GPLv3. The Connection
+  model was worked out by tracing its firmware. The 6502 passes Klaus Dormann's functional test. The
   Tama-Go register behaviour follows Sprite_tm's TamaEmu research; none of
   TamaEmu's code is used.
 - This core: GPLv3. No ROMs, keys or Bandai assets are included.
