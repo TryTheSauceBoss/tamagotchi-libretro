@@ -32,7 +32,7 @@ pub mod map {
     pub const ICACHE_END: u32 = 0x100F_FFFF;
     /// SRAM AHB, 128 Ko.
     pub const SRAM_BASE: u32 = 0x1800_0000;
-    pub const SRAM_END: u32 = 0x1801_FFFF;
+    pub const SRAM_END: u32 = 0x1807_FFFF; // tamagotchi-libretro: 512 KB so the Pix fits (Paradise uses 128 KB)
     /// Mailbox RAM partagee entre les deux coeurs, 4 Ko.
     pub const MAILBOX_BASE: u32 = 0x2000_0000;
     pub const MAILBOX_END: u32 = 0x2000_0FFF;
@@ -40,7 +40,7 @@ pub mod map {
     pub const FLASH_BASE: u32 = 0x6000_0000;
     pub const FLASH_END: u32 = 0x6FFF_FFFF;
 
-    pub const SRAM_SIZE: usize = 128 * 1024;
+    pub const SRAM_SIZE: usize = 512 * 1024;
     pub const MAILBOX_SIZE: usize = 4 * 1024;
 
     /// Regions bit-band du Cortex-M. Chaque bit d'un octet de la region source
@@ -324,6 +324,17 @@ impl MmioTrace {
     }
 }
 
+/// tamagotchi-libretro: board-specific peripherals outside Capybara's model
+/// (Tamagotchi Pix). Consulted before the built-in MMIO map.
+pub trait ExtMmio {
+    fn claims(&self, page: u32) -> bool;
+    fn read(&mut self, addr: u32) -> u32;
+    fn write(&mut self, addr: u32, val: u32);
+    /// Called by the runtime with the CPU cycle counter.
+    fn tick(&mut self, _cycles: u64) {}
+    fn as_any(&self) -> &dyn core::any::Any;
+}
+
 pub struct MemoryBus {
     /// Adresse de l'instruction en cours, renseignee par le coeur avant chaque
     /// execution. Sert uniquement a attribuer les acces dans la trace.
@@ -333,6 +344,10 @@ pub struct MemoryBus {
     pub sram: InternalSram,
     pub boot_rom: BootRom,
     pub mmio_trace: MmioTrace,
+    /// tamagotchi-libretro: external PSRAM at 0x3000_0000 (Tamagotchi Pix).
+    /// Empty on models without it.
+    pub ext_ram: Vec<u8>,
+    pub ext_mmio: Option<alloc::boxed::Box<dyn ExtMmio + Send>>,
 }
 
 impl Default for MemoryBus {
@@ -344,6 +359,8 @@ impl Default for MemoryBus {
             sram: InternalSram::default(),
             boot_rom: BootRom::default(),
             mmio_trace: MmioTrace::default(),
+            ext_ram: Vec::new(),
+            ext_mmio: None,
         }
     }
 }
@@ -388,6 +405,9 @@ impl MemoryBus {
             0xE000_E000..=0xE000_EFFF => {
                 let val = nvic.read_reg(addr & !3);
                 ((val >> ((addr & 3) * 8)) & 0xFF) as u8
+            }
+            0x3000_0000..=0x3FFF_FFFF if ((addr - 0x3000_0000) as usize) < self.ext_ram.len() => {
+                self.ext_ram[(addr - 0x3000_0000) as usize]
             }
             _ => {
                 let pc = self.current_pc;
@@ -443,6 +463,9 @@ impl MemoryBus {
                 current &= !(0xFF << shift);
                 current |= (val as u32) << shift;
                 nvic.write_reg(aligned, current);
+            }
+            0x3000_0000..=0x3FFF_FFFF if ((addr - 0x3000_0000) as usize) < self.ext_ram.len() => {
+                self.ext_ram[(addr - 0x3000_0000) as usize] = val;
             }
             _ => {
                 let pc = self.current_pc;
@@ -565,6 +588,9 @@ impl MemoryBus {
                     self.sram.data[i + 3],
                 ]);
             }
+        } else if addr >= 0x3000_0000 && ((addr - 0x3000_0000) as usize) + 3 < self.ext_ram.len() {
+            let i = (addr - 0x3000_0000) as usize;
+            return u32::from_le_bytes([self.ext_ram[i], self.ext_ram[i + 1], self.ext_ram[i + 2], self.ext_ram[i + 3]]);
         } else if addr < map::PRAM_END {
             let i = addr as usize;
             if i + 3 < self.pram.data.len() {
@@ -606,6 +632,10 @@ impl MemoryBus {
                 self.sram.data[i..i + 4].copy_from_slice(&val.to_le_bytes());
                 return;
             }
+        } else if addr >= 0x3000_0000 && ((addr - 0x3000_0000) as usize) + 3 < self.ext_ram.len() {
+            let i = (addr - 0x3000_0000) as usize;
+            self.ext_ram[i..i + 4].copy_from_slice(&val.to_le_bytes());
+            return;
         }
         if let Some((target, bit)) = map::bitband_target(addr) {
             let mut byte = self.read_u8(target, periph, nvic);
@@ -812,6 +842,11 @@ impl MemoryBus {
     fn lire_mmio(&mut self, addr: u32, p: &mut Peripherals) -> u32 {
         let page = addr & !0xFFF;
         let off = addr & 0xFFF;
+        if let Some(ext) = self.ext_mmio.as_mut() {
+            if ext.claims(page) {
+                return ext.read(addr);
+            }
+        }
         match page {
             0x4000_7000 if off < 0x40 => p.timers.read_buzzer_reg(off),
             periph::CHECKSUM => p.crc.read_reg(off),
@@ -869,6 +904,12 @@ impl MemoryBus {
         self.mmio_trace.record_any_write(addr, val, pc);
         let page = addr & !0xFFF;
         let off = addr & 0xFFF;
+        if let Some(ext) = self.ext_mmio.as_mut() {
+            if ext.claims(page) {
+                ext.write(addr, val);
+                return;
+            }
+        }
         match page {
             0x4000_7000 if off < 0x40 => p.timers.write_buzzer_reg(off, val),
             periph::SPI0 if off == 0x1C => {

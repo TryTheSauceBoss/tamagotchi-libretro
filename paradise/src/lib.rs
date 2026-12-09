@@ -7,6 +7,7 @@
 //! keep the game's own flash save.
 extern crate alloc;
 pub mod emulator;
+pub mod pix;
 
 use core::ffi::c_void;
 use std::collections::VecDeque;
@@ -517,6 +518,9 @@ pub unsafe extern "C" fn pdz_create(data: *const u8, len: usize, key: u32, has_k
         return core::ptr::null_mut();
     }
     periph.fuses.device_key = key;
+    // The boot ROM leaves the XIP window pointing at the code region; the Pix
+    // calls into it before programming the register itself.
+    periph.xip.base = if table.sram_code.addr != 0 { table.sram_code.addr } else { table.user_code.addr.wrapping_add(table.user_code.len) };
     bus.flash.figer_reference();
 
     let my_lab = bus.flash.data.get(0x11000..0x11000 + MY_LAB_DRIVER.len()) == Some(MY_LAB_DRIVER)
@@ -821,3 +825,95 @@ pub unsafe extern "C" fn pdz_reset(m: *mut Paradise) {
 
 #[allow(dead_code)]
 fn _assert_ffi_safe(_: *mut c_void) {}
+
+/// Debug summary for bring-up work.
+pub fn pdz_debug(m: &Paradise) -> String {
+    format!("pc={:#010x} lr={:#010x} halted={} sleeping={} cycles={} disp_en={} {}x{} trames={}",
+        m.cpu.regs.pc, m.cpu.regs.lr, m.halted, m.sleeping(), m.cpu.cycles,
+        m.periph.display.is_enabled, m.periph.display.width, m.periph.display.height, m.periph.display.trames)
+}
+
+/// Bring-up helpers for new Sonix models (used by examples, not by the core).
+pub mod bringup {
+    use super::*;
+    use crate::emulator::cpu::Disassembler;
+
+    /// Fits the Pix board: 8 MB PSRAM and the extra peripherals.
+    pub fn make_pix(m: &mut Paradise) {
+        m.bus.ext_ram = vec![0; 8 << 20];
+        let clock = std::sync::Arc::new(std::sync::Mutex::new((1_765_300_000i64, 0i64)));
+        m.bus.ext_mmio = Some(Box::new(crate::pix::PixBoard::new(clock)));
+    }
+
+    pub fn pix_board(m: &mut Paradise) -> Option<&crate::pix::PixBoard> {
+        m.bus.ext_mmio.as_ref().and_then(|e| e.as_any().downcast_ref::<crate::pix::PixBoard>())
+    }
+
+    pub fn machine(m: &mut Paradise) -> (&mut Cpu, &mut MemoryBus, &mut Peripherals) {
+        (&mut m.cpu, &mut m.bus, &mut m.periph)
+    }
+
+    pub fn disasm(m: &mut Paradise, at: u32, n: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pc = at;
+        for _ in 0..n {
+            let w1 = m.bus.read_u16(pc, &mut m.periph, &m.cpu.nvic);
+            let w2 = m.bus.read_u16(pc + 2, &mut m.periph, &m.cpu.nvic);
+            let i = Disassembler::disassemble(pc, &[w1, w2]);
+            out.push(format!("{:08x}: {:<8} {}", pc, i.mnemonic, i.operands));
+            pc += if i.is_32bit { 4 } else { 2 };
+        }
+        out
+    }
+
+    thread_local! { pub static WATCH: std::cell::Cell<Option<u32>> = std::cell::Cell::new(std::env::var("WATCH").ok().map(|v| u32::from_str_radix(&v, 16).unwrap())); }
+
+    /// Steps until a fault or `max` instructions; returns (result text, last pcs).
+    pub fn run_traced(m: &mut Paradise, max: u64) -> (String, Vec<u32>) {
+        let mut ring = std::collections::VecDeque::new();
+        m.bus.mmio_trace.enabled = true;
+        let stop_at = std::env::var("STOPAT").ok().map(|v| u32::from_str_radix(&v, 16).unwrap());
+        let mut calls: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
+        let mut last_lr = 0;
+        for n in 0..max {
+            let pc = m.cpu.regs.pc;
+            if m.cpu.regs.lr != last_lr { last_lr = m.cpu.regs.lr; calls.push_back((pc, last_lr)); if calls.len() > 40 { calls.pop_front(); } }
+            if let Some(w) = WATCH.with(|w| w.get()) { if pc == w { let r = &m.cpu.regs; eprintln!("WATCH {:x} r0={:x} r1={:x} r2={:x} r3={:x} lr={:x}", pc, r.r[0], r.r[1], r.r[2], r.r[3], r.lr); } }
+            if Some(pc) == stop_at {
+                let c: Vec<String> = calls.iter().map(|(p, l)| format!("{:x}<-{:x}", p, l)).collect();
+                return (format!("STOPAT {:#x} after {} instr lr={:#x}\ncalls: {}", pc, n, m.cpu.regs.lr, c.join(" ")), ring.into());
+            }
+            ring.push_back(pc);
+            if ring.len() > 64 { ring.pop_front(); }
+            if n & 255 == 0 { if let Some(e) = m.bus.ext_mmio.as_mut() { e.tick(m.cpu.cycles); } }
+            match m.cpu.step(&mut m.bus, &mut m.periph) {
+                StepResult::Ok(_) => {}
+                StepResult::Undefined(op) => return (format!("UNDEFINED op {:#06x} at {:#010x} after {} instr", op, pc, n), ring.into()),
+                StepResult::Halt => return (format!("HALT at {:#010x} after {} instr", pc, n), ring.into()),
+                StepResult::Breakpoint => return (format!("BKPT at {:#010x}", pc), ring.into()),
+            }
+            if m.periph.snsys.reveil_demande && m.sleeping() {
+                return (format!("SLEEP after {} instr", n), ring.into());
+            }
+        }
+        (format!("still running after {} instr, pc={:#010x}", max, m.cpu.regs.pc), ring.into())
+    }
+
+    pub fn report_mmio(m: &Paradise) -> String {
+        fn group(map: &std::collections::BTreeMap<u32, crate::emulator::mmu::MmioStat>) -> String {
+            let mut s = String::new();
+            let mut it = map.iter().peekable();
+            while let Some((&a, st)) = it.next() {
+                let (mut end, mut r, mut w, first) = (a, st.reads, st.writes, st.first_pc);
+                let mut last = st.last_write;
+                while let Some((&b, st2)) = it.peek() {
+                    if b > end + 0x10 { break; }
+                    end = b; r += st2.reads; w += st2.writes; last = st2.last_write; it.next();
+                }
+                s += &format!("  {:#010x}..{:#010x} r{} w{} last={:#x} first_pc={:#010x}\n", a, end, r, w, last, first);
+            }
+            s
+        }
+        format!("unknown MMIO:\n{}off-map:\n{}", group(&m.bus.mmio_trace.unknown), group(&m.bus.mmio_trace.off_map))
+    }
+}

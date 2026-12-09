@@ -112,6 +112,12 @@ impl Thumb16 {
             // 1111 sont UDF et SVC, que le modele ne traite pas.
             0xD => {
                 let cond = (w >> 8) & 0xF;
+                if cond == 0xF {
+                    // SVC: taken before the next instruction (tamagotchi-libretro).
+                    nvic.svc_pending = true;
+                    nvic.en_attente = true;
+                    return StepResult::Ok(1);
+                }
                 if cond >= 0xE {
                     return StepResult::Undefined(w);
                 }
@@ -655,7 +661,11 @@ impl Thumb16 {
                 addr += 4;
             }
         }
-        regs.set_reg(rn, addr);
+        // LDM with the base in the list loads it and does not write back
+        // (tamagotchi-libretro fix; the Pix heap's free() relies on it).
+        if !(is_ldm && list & (1 << rn) != 0) {
+            regs.set_reg(rn, addr);
+        }
         StepResult::Ok(2)
     }
 

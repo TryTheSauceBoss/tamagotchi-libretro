@@ -24,6 +24,21 @@ pub struct Nvic {
     /// et le coeur l'efface quand il regarde et ne trouve rien.
     #[serde(default = "vrai")]
     pub en_attente: bool,
+    /// tamagotchi-libretro: PendSV (exception 14) and SVCall (11), used by the
+    /// RTOS in the Tamagotchi Pix firmware.
+    #[serde(default)]
+    pub pendsv_pending: bool,
+    #[serde(default)]
+    pub svc_pending: bool,
+    /// Interrupt priorities (IPR) and system handler priorities (SHPR1-3).
+    #[serde(default = "prio_defaut")]
+    pub ipr: alloc::vec::Vec<u8>,
+    #[serde(default)]
+    pub shpr: [u8; 12],
+}
+
+fn prio_defaut() -> alloc::vec::Vec<u8> {
+    alloc::vec![0; 240]
 }
 
 impl Default for Nvic {
@@ -41,6 +56,10 @@ impl Default for Nvic {
             reset_requested: false,
             systick_pending: false,
             en_attente: true,
+            pendsv_pending: false,
+            svc_pending: false,
+            ipr: prio_defaut(),
+            shpr: [0; 12],
         }
     }
 }
@@ -51,6 +70,15 @@ impl Nvic {
             0xE000_E010 => self.syst_csr,
             0xE000_E014 => self.syst_rvr,
             0xE000_E018 => self.syst_cvr,
+            0xE000_ED04 => ((self.pendsv_pending as u32) << 28) | ((self.systick_pending as u32) << 26),
+            0xE000_E400..=0xE000_E4EF => {
+                let i = (addr - 0xE000_E400) as usize;
+                u32::from_le_bytes([self.ipr[i], self.ipr[i + 1], self.ipr[i + 2], self.ipr[i + 3]])
+            }
+            0xE000_ED18..=0xE000_ED23 => {
+                let i = (addr - 0xE000_ED18) as usize;
+                u32::from_le_bytes([self.shpr[i], self.shpr[i + 1], self.shpr[i + 2], self.shpr[i + 3]])
+            }
             0xE000_ED08 => self.vtor,
             0xE000_ED0C => 0xFA05_0000 | self.aircr_prigroup,
             0xE000_E100..=0xE000_E11C => {
@@ -71,6 +99,20 @@ impl Nvic {
             0xE000_E010 => self.syst_csr = val & 0x7,
             0xE000_E014 => self.syst_rvr = val & 0x00FF_FFFF,
             0xE000_E018 => self.syst_cvr = 0, // Write clears CVR
+            0xE000_E400..=0xE000_E4EF => {
+                let i = (addr - 0xE000_E400) as usize;
+                self.ipr[i..i + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            0xE000_ED18..=0xE000_ED23 => {
+                let i = (addr - 0xE000_ED18) as usize;
+                self.shpr[i..i + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            0xE000_ED04 => {
+                if val & (1 << 28) != 0 { self.pendsv_pending = true; }
+                if val & (1 << 27) != 0 { self.pendsv_pending = false; }
+                if val & (1 << 26) != 0 { self.systick_pending = true; }
+                if val & (1 << 25) != 0 { self.systick_pending = false; }
+            }
             0xE000_ED08 => self.vtor = val & 0xFFFF_FF80,
             0xE000_ED0C => {
                 // AIRCR writes require VECTKEY; reads return VECTKEYSTAT.
@@ -101,6 +143,51 @@ impl Nvic {
 
     /// Numero d'exception du SysTick dans la table de vecteurs.
     pub const SYSTICK_EXCEPTION: u32 = 15;
+
+    /// Priority of an exception number (system handlers 4-15, IRQs 16+).
+    pub fn priority(&self, exception: u32) -> u8 {
+        if exception >= 16 {
+            self.ipr.get((exception - 16) as usize).copied().unwrap_or(0)
+        } else if exception >= 4 {
+            self.shpr[(exception - 4) as usize]
+        } else {
+            0
+        }
+    }
+
+    /// Highest-priority pending, enabled IRQ that BASEPRI does not mask.
+    pub fn best_pending_irq(&self, basepri: u32) -> Option<u32> {
+        let mut best: Option<(u8, u32)> = None;
+        for idx in 0..8 {
+            let mut active = self.iser[idx] & self.ispr[idx];
+            while active != 0 {
+                let bit = active.trailing_zeros();
+                active &= active - 1;
+                let irq = idx as u32 * 32 + bit;
+                if self.masked(irq + 16, basepri) {
+                    continue;
+                }
+                let p = self.priority(irq + 16);
+                if best.map_or(true, |(bp, _)| p < bp) {
+                    best = Some((p, irq));
+                }
+            }
+        }
+        best.map(|(_, irq)| irq)
+    }
+
+    /// Anything at all waiting, masked or not.
+    pub fn anything_pending(&self) -> bool {
+        self.systick_pending || self.pendsv_pending
+            || (0..8).any(|i| self.iser[i] & self.ispr[i] != 0)
+    }
+
+    /// True if BASEPRI masks this exception.
+    pub fn masked(&self, exception: u32, basepri: u32) -> bool {
+        basepri != 0 && self.priority(exception) as u32 >= basepri
+    }
+    pub const PENDSV_EXCEPTION: u32 = 14;
+    pub const SVCALL_EXCEPTION: u32 = 11;
 
     pub fn tick_systick(&mut self, cycles: u32) -> bool {
         if (self.syst_csr & 1) == 0 {

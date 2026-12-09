@@ -101,22 +101,38 @@ impl Cpu {
             return StepResult::Halt;
         }
 
+        // SVC is synchronous: it is taken right after the instruction.
+        if self.nvic.svc_pending {
+            self.nvic.svc_pending = false;
+            self.enter_exception(Nvic::SVCALL_EXCEPTION, bus, periph);
+            return StepResult::Ok(1);
+        }
         // Exceptions en attente. On ne les prend que depuis le mode Thread :
         // sans modele de priorites, autoriser la preemption d'un handler par un
         // autre empilerait indefiniment.
         if self.nvic.en_attente && self.regs.mode == Mode::Thread && self.regs.primask == 0 {
-            if self.nvic.systick_pending {
+            let bp = self.regs.basepri;
+            if self.nvic.systick_pending && !self.nvic.masked(Nvic::SYSTICK_EXCEPTION, bp) {
                 self.nvic.systick_pending = false;
                 self.enter_exception(Nvic::SYSTICK_EXCEPTION, bus, periph);
                 return StepResult::Ok(1);
             }
-            if let Some(irq) = self.nvic.get_highest_pending_irq() {
+            if let Some(irq) = self.nvic.best_pending_irq(bp) {
                 self.enter_exception(irq + 16, bus, periph);
+                return StepResult::Ok(1);
+            }
+            // PendSV has the lowest priority: it runs once nothing else waits.
+            if self.nvic.pendsv_pending && !self.nvic.masked(Nvic::PENDSV_EXCEPTION, bp) {
+                self.nvic.pendsv_pending = false;
+                self.enter_exception(Nvic::PENDSV_EXCEPTION, bus, periph);
                 return StepResult::Ok(1);
             }
             // Rien a prendre, et on etait en etat de le prendre : inutile de
             // regarder a nouveau tant que rien n'est demande.
-            self.nvic.en_attente = false;
+            // Keep looking while something is only masked by BASEPRI.
+            if !self.nvic.anything_pending() {
+                self.nvic.en_attente = false;
+            }
         }
 
         // La trace MMIO attribue chaque acces a l'instruction qui le provoque.
@@ -348,6 +364,7 @@ impl Cpu {
         bus: &mut MemoryBus,
         periph: &mut Peripherals,
     ) {
+        let from_psp = self.regs.use_psp();
         let mut sp = self.regs.get_sp();
 
         // L'etat du bloc IT voyage dans le xPSR empile, aux places que lui donne
@@ -378,7 +395,8 @@ impl Cpu {
         }
         self.regs.set_sp(sp);
 
-        self.regs.lr = 0xFFFF_FFF9; // Return to Thread mode with Main Stack
+        // Return to Thread mode on the stack that was in use.
+        self.regs.lr = if from_psp { 0xFFFF_FFFD } else { 0xFFFF_FFF9 };
         self.regs.mode = Mode::Handler;
         // Le gestionnaire demarre hors de tout bloc IT.
         self.regs.itstate = 0;
@@ -395,7 +413,14 @@ impl Cpu {
     /// Restaure le contexte empile par `enter_exception` et rend la main au
     /// code interrompu.
     fn exception_return(&mut self, bus: &mut MemoryBus, periph: &mut Peripherals) {
-        let mut sp = self.regs.get_sp();
+        // EXC_RETURN selects the stack to unstack from (tamagotchi-libretro).
+        let exc_return = self.regs.pc | 1;
+        if exc_return & 0xF == 0xD {
+            self.regs.control |= 2;
+        } else {
+            self.regs.control &= !2;
+        }
+        let mut sp = if exc_return & 0xF == 0xD { self.regs.psp } else { self.regs.msp };
         let mut pop = |bus: &mut MemoryBus, periph: &mut Peripherals, nvic: &Nvic| {
             let v = bus.read_u32(sp, periph, nvic);
             sp += 4;
@@ -420,8 +445,8 @@ impl Cpu {
         self.regs.xpsr = xpsr;
         // Le bloc IT interrompu reprend la ou il en etait.
         self.regs.itstate = ((((xpsr >> 25) & 0x3) | (((xpsr >> 10) & 0x3F) << 2)) & 0xFF) as u8;
-        self.regs.mode = Mode::Thread;
-        self.regs.set_sp(sp);
+        self.regs.mode = if exc_return & 0xF == 0x1 { Mode::Handler } else { Mode::Thread };
+        if exc_return & 0xF == 0xD { self.regs.psp = sp; } else { self.regs.msp = sp; }
         self.regs.pc = ret & !1;
     }
 }
