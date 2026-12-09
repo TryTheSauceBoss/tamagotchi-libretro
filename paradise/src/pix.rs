@@ -174,12 +174,32 @@ impl Lcd {
     }
 }
 
+/// 32-bit timers used as PWM: 0x4000_3000 (backlight) and 0x4000_6000 (the
+/// buzzer). Clock 12 MHz; MR3 (0x24) is the period, PWMCTRL (0x34) turns the
+/// output on.
+const TIMER_PAGES: [u32; 2] = [0x4000_3000, 0x4000_6000];
+const BUZZER: usize = 1;
+const TIMER_CLOCK: f32 = 12_000_000.0;
+
 pub struct PixBoard {
     i2c: I2c,
     lcd: Lcd,
+    timers: [[u32; 16]; 2],
 }
 
 impl PixBoard {
+    /// Buzzer pitch in Hz, 0 when silent.
+    pub fn tone_hz(&self) -> f32 {
+        let t = &self.timers[BUZZER];
+        let running = t[0] & 1 != 0 && t[0x34 / 4] != 0;
+        let period = t[0x24 / 4];
+        if !running || period == 0 {
+            return 0.0;
+        }
+        let hz = TIMER_CLOCK / period as f32;
+        if (20.0..=12_000.0).contains(&hz) { hz } else { 0.0 }
+    }
+
     pub fn i2c_log(&self) -> &[String] {
         &self.i2c.log
     }
@@ -199,9 +219,10 @@ impl PixBoard {
     ///
     /// Sprite entry (8 bytes at 0x4005_6800): w0 character number;
     /// w1 bits 0-9 X offset from the screen centre (sign in w3 bit 6);
-    /// w2 bits 0-9 Y offset upward from the centre, bits 10-12 height code,
-    /// bits 13-15 width code (size = 8 << code); w3 bits 0-1 colour depth
-    /// (0: 2 bpp, 1: 4 bpp, 2: 8 bpp), bits 8-11 palette, bit 15 visible.
+    /// w2 bits 0-9 Y offset upward from the centre, bits 10-12 width code,
+    /// bits 13-15 height code (size = 8 << code); w3 bits 0-1 colour depth
+    /// (0: 2 bpp, 1: 4 bpp, 2: 8 bpp; 3 seen on highlighted text, drawn as
+    /// 4 bpp), bits 8-11 palette, bit 15 visible.
     /// Pixels are packed LSB-first, rows of `width` pixels, and a sprite's
     /// data starts at character RAM + number * its size in bytes. Palettes
     /// (0x4005_4800) hold BGR555 colours, bit 15 = transparent.
@@ -224,9 +245,9 @@ impl PixBoard {
             if y >= 512 {
                 y -= 1024;
             }
-            let h = 8i32 << ((w2 >> 10) & 7);
-            let w = 8i32 << (w2 >> 13);
-            let bpp = match w3 & 3 { 0 => 2, 1 => 4, _ => 8 };
+            let w = 8i32 << ((w2 >> 10) & 7);
+            let h = 8i32 << (w2 >> 13);
+            let bpp = match w3 & 3 { 0 => 2, 2 => 8, _ => 4 };
             let pal = ((w3 >> 8) & 15) as u32;
             let bytes = (w * h * bpp / 8) as u32;
             let base = char_base.wrapping_add(chr as u32 * bytes);
@@ -274,13 +295,14 @@ impl PixBoard {
                 log: Vec::new(),
             },
             lcd: Lcd { regs: vec![0; ((LCD_END - LCD_BASE) / 4) as usize], cycles: 0, panel_log: Vec::new() },
+            timers: [[0; 16]; 2],
         }
     }
 }
 
 impl ExtMmio for PixBoard {
     fn claims(&self, page: u32) -> bool {
-        page == I2C_PAGE || (LCD_BASE..LCD_END).contains(&page)
+        page == I2C_PAGE || (LCD_BASE..LCD_END).contains(&page) || TIMER_PAGES.contains(&page)
     }
 
     fn tick(&mut self, cycles: u64) {
@@ -295,6 +317,10 @@ impl ExtMmio for PixBoard {
         if (LCD_BASE..LCD_END).contains(&addr) {
             return self.lcd.read(addr);
         }
+        if let Some(t) = TIMER_PAGES.iter().position(|&p| p == addr & !0xFFF) {
+            let off = (addr & 0xFFF) as usize;
+            return if off < 0x40 { self.timers[t][off / 4] } else { 0 };
+        }
         let i = &mut self.i2c;
         match addr & 0xFFF {
             0x04 => i.status,
@@ -307,6 +333,14 @@ impl ExtMmio for PixBoard {
     fn write(&mut self, addr: u32, val: u32) {
         if (LCD_BASE..LCD_END).contains(&addr) {
             return self.lcd.write(addr, val);
+        }
+        if let Some(t) = TIMER_PAGES.iter().position(|&p| p == addr & !0xFFF) {
+            let off = (addr & 0xFFF) as usize;
+            if off < 0x40 {
+                // 0x00 bit 1 resets the counter; 0x3C clears interrupts.
+                self.timers[t][off / 4] = if off == 0 { val & !2 } else if off == 0x3C { 0 } else { val };
+            }
+            return;
         }
         let i = &mut self.i2c;
         let off = addr & 0xFFF;

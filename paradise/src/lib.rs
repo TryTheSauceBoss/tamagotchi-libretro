@@ -256,6 +256,11 @@ impl Paradise {
 
     /// Current buzzer pitch in Hz, 0 for silence (follows Capybara's app logic).
     fn current_note(&mut self) -> f32 {
+        if self.pix {
+            return self.bus.ext_mmio.as_ref()
+                .and_then(|e| e.as_any().downcast_ref::<pix::PixBoard>())
+                .map_or(0.0, |b| b.tone_hz());
+        }
         if let Some(n) = self.pwm_note() {
             self.was_playing = n > 0.0;
             self.stale_until = 0;
@@ -948,10 +953,22 @@ pub mod bringup {
         let stop_at = std::env::var("STOPAT").ok().map(|v| u32::from_str_radix(&v, 16).unwrap());
         let mut calls: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
         let mut last_lr = 0;
+        // PRESS="sec:mask,sec:mask" holds buttons for 0.1 s at those console seconds.
+        let presses: Vec<(f64, u8)> = std::env::var("PRESS").ok().map(|v| v.split(',').filter_map(|kv| { let mut it = kv.split(':'); Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?)) }).collect()).unwrap_or_default();
+        let mut abs_cycles: u64 = 0;
+        let mut last_c = m.cpu.cycles;
         for n in 0..max {
+            if n & 0xFFF == 0 && !presses.is_empty() {
+                let c = m.cpu.cycles; abs_cycles += c.saturating_sub(last_c); last_c = c;
+                let t = abs_cycles as f64 / 96e6;
+                let mut mask = 0u8;
+                for &(s, k) in &presses { if t >= s && t < s + 0.1 { mask |= k; } }
+                if mask != m.held { m.held = mask; m.apply_buttons(); }
+                if let Some(stop) = std::env::var("STOPSEC").ok().and_then(|v| v.parse::<f64>().ok()) { if t >= stop { return (format!("STOPSEC at {:.2}s", t), ring.into()); } }
+            }
             let pc = m.cpu.regs.pc;
             if m.cpu.regs.lr != last_lr { last_lr = m.cpu.regs.lr; calls.push_back((pc, last_lr)); if calls.len() > 40 { calls.pop_front(); } }
-            if let Some(w) = WATCH.with(|w| w.get()) { if pc == w { let r = &m.cpu.regs; let (r0, r1, r2, r3, lr) = (r.r[0], r.r[1], r.r[2], r.r[3], r.lr); let mut mem = String::new(); if std::env::var("WATCHMEM").is_ok() { for k in 0..20 { mem += &format!("{:02x}", m.bus.read_u8(r1 + k, &mut m.periph, &m.cpu.nvic)); } } eprintln!("WATCH {:x} r0={:x} r1={:x} r2={:x} r3={:x} lr={:x} [r1]={}", pc, r0, r1, r2, r3, lr, mem); } }
+            if let Some(w) = WATCH.with(|w| w.get()) { if pc == w { let r = &m.cpu.regs; let (r0, r1, r2, r3, lr) = (r.r[0], r.r[1], r.r[2], r.r[3], r.lr); let r6 = r.r[6]; let r6m = [m.bus.read_u32(r6, &mut m.periph, &m.cpu.nvic), m.bus.read_u32(r6 + 4, &mut m.periph, &m.cpu.nvic)]; eprintln!("R6 {:x} [{:?}]", r6, r6m); let mut mem = String::new(); if std::env::var("WATCHMEM").is_ok() { for k in 0..20 { mem += &format!("{:02x}", m.bus.read_u8(r1 + k, &mut m.periph, &m.cpu.nvic)); } } eprintln!("WATCH {:x} r0={:x} r1={:x} r2={:x} r3={:x} lr={:x} [r1]={}", pc, r0, r1, r2, r3, lr, mem); } }
             if Some(pc) == stop_at {
                 let c: Vec<String> = calls.iter().map(|(p, l)| format!("{:x}<-{:x}", p, l)).collect();
                 return (format!("STOPAT {:#x} after {} instr lr={:#x}\ncalls: {}", pc, n, m.cpu.regs.lr, c.join(" ")), ring.into());

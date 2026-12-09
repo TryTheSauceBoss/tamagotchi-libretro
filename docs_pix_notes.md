@@ -30,7 +30,7 @@ Display engine (as far as known, see `PixBoard::render`):
 - Character RAM at the address in register 0x4C (0x1801_8000), sprite data
   linear, LSB-first, at number x sprite size in bytes.
 - Entry: w0 number; w1 X from centre (sign in w3 bit 6); w2 Y upward from
-  centre, height code bits 10-12, width code bits 13-15 (8 << code);
+  centre, width code bits 10-12, height code bits 13-15 (8 << code);
   w3 depth bits 0-1 (2/4/8 bpp), palette bits 8-11, visible bit 15.
 
 Buttons: GPIO port 2 pins 0-2, read through bit-band, high while pressed.
