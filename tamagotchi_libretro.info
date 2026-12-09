@@ -1,0 +1,35 @@
+# Software Information
+display_name = "Bandai - Tamagotchi (TamaLIB + Capybara)"
+authors = "Jean-Christophe Rona (TamaLIB)|infinition (Capybara)"
+supported_extensions = "bin|b|rom"
+corename = "Tamagotchi"
+categories = "Emulator"
+license = "GPLv3"
+permissions = ""
+display_version = "1.0.0"
+
+# Hardware Information
+manufacturer = "Bandai"
+systemname = "Tamagotchi"
+systemid = "tamagotchi"
+
+# Libretro Features
+supports_no_game = "false"
+savestate = "true"
+savestate_features = "basic"
+cheats = "false"
+input_descriptors = "true"
+memory_descriptors = "false"
+libretro_saves = "false"
+core_options = "true"
+core_options_version = "1.0"
+load_subsystem = "false"
+hw_render = "false"
+needs_fullpath = "false"
+disk_control = "false"
+is_experimental = "false"
+
+firmware_count = 0
+notes = "(!) Classic models: P1, P2, Angel, Mothra and other Epson E0C6S46/S48 ROMs.|(!) Tamagotchi Paradise and My Lab: raw 16 MB flash dumps. The first boot of each dump searches for its device key (one time, a few minutes); the key is cached in system/tamagotchi/keys/.|(!) Saves are written automatically to the saves folder."
+
+description = "Multi-model Tamagotchi core. Picks the emulator from the ROM: TamaLIB for first-generation models, Capybara's SNC73410 models for Tamagotchi Paradise and My Lab."

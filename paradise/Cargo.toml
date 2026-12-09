@@ -1,0 +1,25 @@
+[package]
+name = "tama-paradise"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Tamagotchi Paradise / My Lab backend for the Tamagotchi libretro core, built on Capybara's SNC73410 models"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "std"] }
+# Capybara's display model names egui::Color32 for its desktop preview only.
+egui = { path = "shim/egui", package = "egui-color-shim" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[features]
+# Capybara's sources also build for an embedded port; this backend uses the desktop models.
+embedded = []
+recomp = []

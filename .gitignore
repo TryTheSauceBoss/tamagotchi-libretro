@@ -1,0 +1,10 @@
+*.o
+*.so
+*.dll
+*.dylib
+paradise/target/
+paradise/.cargo/
+test/harness
+*.ppm
+*.key
+*.bin

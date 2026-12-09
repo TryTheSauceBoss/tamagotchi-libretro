@@ -1,0 +1,87 @@
+# Bandai - Tamagotchi (multi-model libretro core)
+
+One RetroArch core for several Tamagotchi generations. It looks at the ROM and
+picks the right emulator:
+
+| ROM | Size | Emulator inside the core |
+|---|---|---|
+| Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
+| Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
+| Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
+
+Not supported, because no working emulator exists for them yet: Connection
+V1-V6, iD/iDL, P's, 4U, m!x, Meets/On, Smart, Pix. The core tells you so if you
+load one.
+
+## Folder layout
+
+Nothing goes in the BIOS folder; no BIOS is needed.
+
+```
+RetroArch/
+├── cores/
+│   └── tamagotchi_libretro_android.so      (installed via Load Core > Install or Restore a Core)
+├── info/
+│   └── tamagotchi_libretro.info            (optional: gives the core its display name)
+├── system/
+│   └── tamagotchi/keys/<id>.key            (created automatically, Paradise/My Lab only)
+└── saves/
+    ├── <rom name>.tama                     (classic models)
+    └── <rom name>.pdzsav                   (Paradise / My Lab)
+
+ROMs/Tamagotchi/                            (anywhere you like)
+├── tama.bin
+├── TamagotchiP2.bin
+├── TamagotchiAngel.bin
+├── tamamot.bin
+├── Tamagotchi_Paradise_Water.bin
+├── Tamagotchi_Paradise_Water.bin.key       (optional, see below)
+└── ...
+```
+
+## Paradise and My Lab device keys
+
+Paradise dumps are encrypted with a key that lives in the chip, not in the
+dump. The first time you load a dump, the core searches for it (a progress bar
+shows on screen, a few minutes on a phone) and saves it in
+`system/tamagotchi/keys/`. Every later boot is instant.
+
+If you already know a dump's key (Capybara's desktop app finds the same key),
+you can skip the search by putting it next to the ROM as `<rom file>.key`,
+containing the 8 hex digits, e.g. `5aaf34fb`.
+
+The dumps carry a "low battery" flag from when they were read; the core clears
+it, as if you put a fresh battery in.
+
+## Controls
+
+| RetroPad | Classic | Paradise / My Lab |
+|---|---|---|
+| Y | A (left) | A (left) |
+| B | B (middle) | B (middle) |
+| A | C (right) | C (right) |
+| X or Start | - | Press the dial |
+| L / R, or d-pad left/right | (d-pad = A/B/C) | Turn the dial (hold to keep turning) |
+
+## Saves and time
+
+The pet is saved automatically: classic models once a minute and on exit,
+Paradise whenever the game writes its own save. RetroArch save states also
+work for classic models.
+
+Core option **Keep time running while closed** (on by default): when you come
+back, the time you were away is applied, like a real toy sitting on a shelf
+(capped at 7 days for classic models). Turn it off if you want time to stop
+when RetroArch is closed.
+
+## Building
+
+GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
+(see `.github/workflows/build.yml`); download the result from the run's
+Artifacts. Locally: `make` (needs a C compiler and Rust).
+
+## Credits and licences
+
+- TamaLIB, Copyright (C) 2021 Jean-Christophe Rona, GPLv2 or later (`deps/tamalib`)
+- Capybara, Copyright (C) 2026 infinition, GPLv3 (`third_party/capybara`, unmodified)
+- This core: GPLv3. No ROMs, keys or Bandai assets are included.

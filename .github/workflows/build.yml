@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust target
+        run: rustup target add aarch64-linux-android
+      - name: Build
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          make platform=android RUST_TARGET=aarch64-linux-android CC="$BIN/aarch64-linux-android24-clang" -j4
+          "$BIN/llvm-strip" --strip-unneeded tamagotchi_libretro_android.so
+          "$BIN/llvm-readelf" -d tamagotchi_libretro_android.so | grep NEEDED
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tamagotchi_libretro_android-arm64
+          path: |
+            tamagotchi_libretro_android.so
+            tamagotchi_libretro.info
+
+  windows:
+    name: Windows x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - name: Build
+        run: |
+          make platform=win RUST_TARGET=x86_64-pc-windows-gnu CC=x86_64-w64-mingw32-gcc -j4
+          x86_64-w64-mingw32-strip tamagotchi_libretro.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tamagotchi_libretro_windows-x64
+          path: |
+            tamagotchi_libretro.dll
+            tamagotchi_libretro.info
+
+  linux:
+    name: Linux x64 (+ headless test build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          make -j4
+          strip tamagotchi_libretro.so
+          gcc -O1 -Iinclude -o test/harness test/harness.c -ldl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tamagotchi_libretro_linux-x64
+          path: |
+            tamagotchi_libretro.so
+            tamagotchi_libretro.info

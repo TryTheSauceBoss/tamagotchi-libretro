@@ -1,0 +1,1047 @@
+/*
+ * Bandai - Tamagotchi (multi-model) libretro core
+ *
+ * Classic models (P1, P2, Angel, Mothra, other E0C6S46/S48 devices) run on
+ * TamaLIB by Jean-Christophe Rona. Tamagotchi Paradise and My Lab run on
+ * Capybara's SNC73410 models by infinition, through the Rust backend in
+ * paradise/. The model is picked from the ROM itself.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 3.
+ */
+#include <libretro.h>
+
+#include <cpu.h>
+#include <hal.h>
+#include <hw.h>
+#include <tamalib.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#define mkdir_p(p) _mkdir(p)
+#else
+#include <unistd.h>
+#include <sys/stat.h>
+#define mkdir_p(p) mkdir(p, 0755)
+#endif
+
+#include "font.h"
+#include "icons.h"
+#include "paradise.h"
+
+#define CORE_NAME    "Tamagotchi"
+#define CORE_VERSION "1.0.0"
+#define FPS          60
+#define AUDIO_RATE   44100
+#define AUDIO_FRAME  (AUDIO_RATE / FPS)
+
+/* Largest frame any backend produces. */
+#define MAX_W 192
+#define MAX_H 160
+
+/* Classic layout: 32x16 LCD at 6x, icon rows above and below. */
+#define CL_SCALE 6
+#define CL_W     (32 * CL_SCALE)
+#define CL_ICON_H 32
+#define CL_H     (CL_ICON_H + 16 * CL_SCALE + CL_ICON_H)
+
+static retro_environment_t environ_cb;
+static retro_video_refresh_t video_cb;
+static retro_audio_sample_batch_t audio_batch_cb;
+static retro_input_poll_t input_poll_cb;
+static retro_input_state_t input_state_cb;
+static retro_log_printf_t log_cb;
+
+enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE };
+enum pdz_phase { PDZ_KEY_SEARCH, PDZ_RUNNING, PDZ_FAILED };
+
+static struct {
+  enum backend be;
+  char model[48];
+  char save_path[1024];
+  char content_path[1024];
+  char system_dir[1024];
+  uint16_t fb[MAX_W * MAX_H];
+  unsigned w, h;
+  int16_t audio[AUDIO_FRAME * 2];
+  unsigned frames;
+
+  /* options */
+  int keep_time;          /* time keeps running while the core is closed */
+  uint16_t lcd_bg, lcd_on, lcd_off;
+
+  /* classic */
+  u12_t rom[8192];
+  uint32_t rom_crc;
+  hal_t hal;
+  bool_t lcd[16][32];
+  bool_t icons[8];
+  uint32_t freq_dhz;
+  int playing;
+  double phase;
+  double tick_frac;
+  uint64_t catchup_ticks; /* emulated ticks still owed for time spent closed */
+  unsigned last_save_frame;
+
+  /* paradise */
+  Paradise *pdz;
+  enum pdz_phase phase_pdz;
+  uint8_t *dump;
+  size_t dump_len;
+  uint32_t dump_crc;
+  KeySearch *search;
+  time_t search_started;
+  uint64_t saved_revision;
+  unsigned revision_changed_frame;
+  unsigned dial_hold;
+  int prev_dial_dir;
+  int prev_dial_btn_l, prev_dial_btn_r;
+  uint8_t prev_mask;
+} g;
+
+/* ------------------------------------------------------------------------- */
+/* helpers                                                                   */
+/* ------------------------------------------------------------------------- */
+
+static void logf_(enum retro_log_level lvl, const char *fmt, ...)
+{
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (log_cb)
+    log_cb(lvl, "[Tamagotchi] %s\n", buf);
+}
+
+static void osd(const char *msg, unsigned frames)
+{
+  struct retro_message m = { msg, frames };
+  environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
+}
+
+static uint32_t crc32_buf(const uint8_t *d, size_t n)
+{
+  uint32_t c = 0xFFFFFFFFu;
+  size_t i;
+  int k;
+  for (i = 0; i < n; i++) {
+    c ^= d[i];
+    for (k = 0; k < 8; k++)
+      c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+  }
+  return ~c;
+}
+
+static uint16_t rgb(unsigned r, unsigned gg, unsigned b)
+{
+  return (uint16_t)(((r >> 3) << 11) | ((gg >> 2) << 5) | (b >> 3));
+}
+
+static void fill(uint16_t c)
+{
+  unsigned i;
+  for (i = 0; i < g.w * g.h; i++)
+    g.fb[i] = c;
+}
+
+static void text(int x, int y, const char *s, uint16_t c, int scale)
+{
+  for (; *s; s++, x += 6 * scale) {
+    const uint8_t *gl = tama_glyph(*s);
+    int r, col, sx, sy;
+    for (r = 0; r < 7; r++)
+      for (col = 0; col < 5; col++)
+        if (gl[r] & (0x10 >> col))
+          for (sy = 0; sy < scale; sy++)
+            for (sx = 0; sx < scale; sx++) {
+              int px = x + col * scale + sx, py = y + r * scale + sy;
+              if (px >= 0 && py >= 0 && px < (int)g.w && py < (int)g.h)
+                g.fb[py * g.w + px] = c;
+            }
+  }
+}
+
+static void text_center(int y, const char *s, uint16_t c, int scale)
+{
+  int w = (int)strlen(s) * 6 * scale - scale;
+  text(((int)g.w - w) / 2, y, s, c, scale);
+}
+
+static int read_file(const char *path, uint8_t **out, size_t *len)
+{
+  FILE *f = fopen(path, "rb");
+  long n;
+  if (!f)
+    return 0;
+  fseek(f, 0, SEEK_END);
+  n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > 64 * 1024 * 1024) {
+    fclose(f);
+    return 0;
+  }
+  *out = (uint8_t *)malloc((size_t)n);
+  if (!*out || fread(*out, 1, (size_t)n, f) != (size_t)n) {
+    free(*out);
+    *out = NULL;
+    fclose(f);
+    return 0;
+  }
+  fclose(f);
+  *len = (size_t)n;
+  return 1;
+}
+
+static int write_file(const char *path, const void *data, size_t len)
+{
+  char tmp[1100];
+  FILE *f;
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  f = fopen(tmp, "wb");
+  if (!f)
+    return 0;
+  if (fwrite(data, 1, len, f) != len) {
+    fclose(f);
+    remove(tmp);
+    return 0;
+  }
+  fclose(f);
+  remove(path);
+  return rename(tmp, path) == 0;
+}
+
+static const char *base_name(const char *p)
+{
+  const char *a = strrchr(p, '/'), *b = strrchr(p, '\\');
+  if (b > a)
+    a = b;
+  return a ? a + 1 : p;
+}
+
+static void make_save_path(const char *ext)
+{
+  const char *dir = NULL;
+  char name[512];
+  char *dot;
+  snprintf(name, sizeof(name), "%s", g.content_path[0] ? base_name(g.content_path) : "tamagotchi");
+  dot = strrchr(name, '.');
+  if (dot)
+    *dot = 0;
+  if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir || !*dir)
+    dir = g.system_dir[0] ? g.system_dir : ".";
+  snprintf(g.save_path, sizeof(g.save_path), "%s/%s.%s", dir, name, ext);
+}
+
+static unsigned cpu_count(void)
+{
+#ifdef _WIN32
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  return si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
+#else
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? (unsigned)n : 1;
+#endif
+}
+
+static int joy(unsigned id)
+{
+  return input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, id) != 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* options                                                                   */
+/* ------------------------------------------------------------------------- */
+
+static struct retro_variable option_defs[] = {
+  { "tama_keep_time", "Keep time running while closed; enabled|disabled" },
+  { "tama_lcd_palette", "Classic LCD colours; Greenish|Grey|White|Inverted" },
+  { NULL, NULL },
+};
+
+static void read_options(void)
+{
+  struct retro_variable v;
+  v.key = "tama_keep_time";
+  v.value = NULL;
+  g.keep_time = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value && !strcmp(v.value, "disabled"));
+
+  v.key = "tama_lcd_palette";
+  v.value = NULL;
+  g.lcd_bg = rgb(0xC8, 0xD2, 0xB4);
+  g.lcd_on = rgb(0x22, 0x2A, 0x1E);
+  g.lcd_off = rgb(0xBA, 0xC4, 0xA6);
+  if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value) {
+    if (!strcmp(v.value, "Grey")) {
+      g.lcd_bg = rgb(0xC4, 0xC4, 0xC0); g.lcd_on = rgb(0x24, 0x24, 0x28); g.lcd_off = rgb(0xB6, 0xB6, 0xB2);
+    } else if (!strcmp(v.value, "White")) {
+      g.lcd_bg = rgb(0xFF, 0xFF, 0xFF); g.lcd_on = rgb(0, 0, 0); g.lcd_off = rgb(0xF0, 0xF0, 0xF0);
+    } else if (!strcmp(v.value, "Inverted")) {
+      g.lcd_bg = rgb(0x10, 0x14, 0x10); g.lcd_on = rgb(0xB8, 0xF0, 0xA0); g.lcd_off = rgb(0x1C, 0x22, 0x1C);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* classic backend (TamaLIB)                                                 */
+/* ------------------------------------------------------------------------- */
+
+#define CL_MAGIC "TAMACL01"
+
+static void *h_malloc(u32_t s) { return malloc(s); }
+static void h_free(void *p) { free(p); }
+static void h_halt(void) {}
+static bool_t h_log_on(log_level_t l) { (void)l; return 0; }
+static void h_log(log_level_t l, char *fmt, ...)
+{
+  char buf[256];
+  va_list ap;
+  if (l != LOG_ERROR)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  logf_(RETRO_LOG_WARN, "TamaLIB: %s", buf);
+}
+static void h_sleep(timestamp_t t) { (void)t; }
+static timestamp_t h_ts(void) { return 0; }
+static void h_screen(void) {}
+static void h_matrix(u8_t x, u8_t y, bool_t v) { if (x < 32 && y < 16) g.lcd[y][x] = v; }
+static void h_icon(u8_t i, bool_t v) { if (i < 8) g.icons[i] = v; }
+static void h_freq(u32_t f) { g.freq_dhz = f; }
+static void h_play(bool_t en) { g.playing = en; }
+static int h_handler(void) { return 0; }
+
+/* State fields in file order: pointer, size. */
+#define CL_FIELDS(X) \
+  X(s->pc, sizeof(u13_t)) X(s->x, sizeof(u12_t)) X(s->y, sizeof(u12_t)) \
+  X(s->a, sizeof(u4_t)) X(s->b, sizeof(u4_t)) X(s->np, sizeof(u5_t)) \
+  X(s->sp, sizeof(u8_t)) X(s->flags, sizeof(u4_t)) X(s->tick_counter, 4) \
+  X(s->clk_timer_2hz_timestamp, 4) X(s->clk_timer_4hz_timestamp, 4) \
+  X(s->clk_timer_8hz_timestamp, 4) X(s->clk_timer_16hz_timestamp, 4) \
+  X(s->clk_timer_32hz_timestamp, 4) X(s->clk_timer_64hz_timestamp, 4) \
+  X(s->clk_timer_128hz_timestamp, 4) X(s->clk_timer_256hz_timestamp, 4) \
+  X(s->prog_timer_timestamp, 4) X(s->prog_timer_enabled, sizeof(bool_t)) \
+  X(s->prog_timer_data, sizeof(u8_t)) X(s->prog_timer_rld, sizeof(u8_t)) \
+  X(s->call_depth, 4) X(s->interrupts, sizeof(interrupt_t) * INT_SLOT_NUM) \
+  X(s->cpu_halted, sizeof(bool_t)) X(s->memory, MEM_BUFFER_SIZE)
+
+static size_t cl_state_size(void)
+{
+  size_t n = 0;
+#define SZ(p, sz) n += (sz);
+  state_t *s = cpu_get_state();
+  (void)s;
+  CL_FIELDS(SZ)
+#undef SZ
+  return n;
+}
+
+static void cl_state_save(uint8_t *out)
+{
+  state_t *s = cpu_get_state();
+#define PUT(p, sz) memcpy(out, (p), (sz)); out += (sz);
+  CL_FIELDS(PUT)
+#undef PUT
+}
+
+static void cl_state_load(const uint8_t *in)
+{
+  state_t *s = cpu_get_state();
+#define GET(p, sz) memcpy((p), in, (sz)); in += (sz);
+  CL_FIELDS(GET)
+#undef GET
+  tamalib_refresh_hw();
+}
+
+/* Save file: magic, rom crc, unix time written, state. */
+static void cl_write_save(void)
+{
+  size_t n = cl_state_size();
+  uint8_t *buf = (uint8_t *)malloc(20 + n);
+  uint64_t now = (uint64_t)time(NULL);
+  if (!buf)
+    return;
+  memcpy(buf, CL_MAGIC, 8);
+  memcpy(buf + 8, &g.rom_crc, 4);
+  memcpy(buf + 12, &now, 8);
+  cl_state_save(buf + 20);
+  write_file(g.save_path, buf, 20 + n);
+  free(buf);
+}
+
+static void cl_read_save(void)
+{
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  uint32_t crc;
+  uint64_t saved;
+  if (!read_file(g.save_path, &buf, &len))
+    return;
+  if (len == 20 + cl_state_size() && !memcmp(buf, CL_MAGIC, 8)) {
+    memcpy(&crc, buf + 8, 4);
+    memcpy(&saved, buf + 12, 8);
+    if (crc == g.rom_crc) {
+      uint64_t now = (uint64_t)time(NULL);
+      cl_state_load(buf + 20);
+      if (g.keep_time && now > saved) {
+        uint64_t away = now - saved;
+        if (away > 7 * 24 * 3600)
+          away = 7 * 24 * 3600;
+        g.catchup_ticks = away * 32768ull;
+      }
+      logf_(RETRO_LOG_INFO, "restored classic save (%s)", g.save_path);
+    }
+  }
+  free(buf);
+}
+
+static const char *cl_identify(uint32_t crc, size_t len)
+{
+  switch (crc) {
+  case 0x5c864cb1: return "Tamagotchi P1";
+  case 0x9f97539e: return "Tamagotchi P2";
+  case 0x87bcb59f: return "Tamagotchi Angel";
+  case 0x85e4bee9: return "Mothra Tamagotchi";
+  case 0x08ffac1b: return "Digital Monster";
+  case 0x19a9e54e: return "Digital Monster Ver.2";
+  case 0x3000cf30: return "Digital Monster Ver.3";
+  default: return len == 12288 ? "E0C6S46 device" : "E0C6S48 device";
+  }
+}
+
+static int cl_load(const uint8_t *data, size_t len)
+{
+  size_t i, words = len / 2;
+  if (len != 12288 && len != 16384)
+    return 0;
+  memset(g.rom, 0, sizeof(g.rom));
+  /* Dumps store each 12-bit word big-endian in two bytes. */
+  for (i = 0; i < words; i++)
+    g.rom[i] = (u12_t)(data[2 * i + 1] | ((data[2 * i] & 0xF) << 8));
+  g.rom_crc = crc32_buf(data, len);
+  snprintf(g.model, sizeof(g.model), "%s", cl_identify(g.rom_crc, len));
+
+  memset(&g.hal, 0, sizeof(g.hal));
+  g.hal.malloc = h_malloc;
+  g.hal.free = h_free;
+  g.hal.halt = h_halt;
+  g.hal.is_log_enabled = h_log_on;
+  g.hal.log = h_log;
+  g.hal.sleep_until = h_sleep;
+  g.hal.get_timestamp = h_ts;
+  g.hal.update_screen = h_screen;
+  g.hal.set_lcd_matrix = h_matrix;
+  g.hal.set_lcd_icon = h_icon;
+  g.hal.set_frequency = h_freq;
+  g.hal.play_frequency = h_play;
+  g.hal.handler = h_handler;
+  tamalib_register_hal(&g.hal);
+  if (tamalib_init(g.rom, NULL, 1000000))
+    return 0;
+  tamalib_set_speed(0);
+  tamalib_set_exec_mode(EXEC_MODE_RUN);
+
+  g.be = BE_CLASSIC;
+  g.w = CL_W;
+  g.h = CL_H;
+  make_save_path("tama");
+  cl_read_save();
+  return 1;
+}
+
+static void cl_run_ticks(uint32_t ticks)
+{
+  const state_t *s = cpu_get_state();
+  uint32_t start = *s->tick_counter;
+  while ((uint32_t)(*s->tick_counter - start) < ticks) {
+    tamalib_set_exec_mode(EXEC_MODE_RUN);
+    tamalib_step();
+  }
+}
+
+static void cl_draw(void)
+{
+  unsigned x, y, i, sx, sy;
+  fill(g.lcd_bg);
+  for (y = 0; y < 16; y++)
+    for (x = 0; x < 32; x++) {
+      uint16_t c = g.lcd[y][x] ? g.lcd_on : g.lcd_off;
+      for (sy = 0; sy < CL_SCALE - 1; sy++)
+        for (sx = 0; sx < CL_SCALE - 1; sx++)
+          g.fb[(CL_ICON_H + y * CL_SCALE + sy) * g.w + x * CL_SCALE + sx] = c;
+    }
+  for (i = 0; i < 8; i++) {
+    unsigned ox = 8 + (i % 4) * 48, oy = i < 4 ? 0 : CL_ICON_H + 16 * CL_SCALE;
+    uint16_t c = g.icons[i] ? g.lcd_on : g.lcd_off;
+    for (y = 0; y < 16; y++)
+      for (x = 0; x < 16; x++)
+        if (tama_icons[i][y][x] == '#')
+          for (sy = 0; sy < 2; sy++)
+            for (sx = 0; sx < 2; sx++)
+              g.fb[(oy + y * 2 + sy) * g.w + ox + x * 2 + sx] = c;
+  }
+}
+
+static void cl_audio(void)
+{
+  unsigned i;
+  double f = g.freq_dhz / 10.0;
+  for (i = 0; i < AUDIO_FRAME; i++) {
+    int16_t v = 0;
+    if (g.playing && f > 20.0) {
+      g.phase += f / AUDIO_RATE;
+      if (g.phase >= 1.0)
+        g.phase -= (double)(int)g.phase;
+      v = g.phase < 0.5 ? 0x1800 : -0x1800;
+    }
+    g.audio[2 * i] = g.audio[2 * i + 1] = v;
+  }
+}
+
+static void cl_frame(void)
+{
+  uint32_t ticks;
+  clock_t t0;
+
+  hw_set_button(BTN_LEFT, joy(RETRO_DEVICE_ID_JOYPAD_Y) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT));
+  hw_set_button(BTN_MIDDLE, joy(RETRO_DEVICE_ID_JOYPAD_B) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN));
+  hw_set_button(BTN_RIGHT, joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT));
+
+  /* Pay back time spent closed in slices, so the frontend stays responsive. */
+  if (g.catchup_ticks) {
+    t0 = clock();
+    while (g.catchup_ticks && (clock() - t0) < CLOCKS_PER_SEC / 80) {
+      uint32_t n = g.catchup_ticks > 32768 ? 32768 : (uint32_t)g.catchup_ticks;
+      cl_run_ticks(n);
+      g.catchup_ticks -= n;
+    }
+  }
+
+  g.tick_frac += 32768.0 / FPS;
+  ticks = (uint32_t)g.tick_frac;
+  g.tick_frac -= ticks;
+  cl_run_ticks(ticks);
+
+  cl_draw();
+  if (g.catchup_ticks) {
+    char line[32];
+    snprintf(line, sizeof(line), "CATCHING UP %luH", (unsigned long)(g.catchup_ticks / 32768 / 3600));
+    text_center(2, line, g.lcd_on, 1);
+  }
+  cl_audio();
+
+  /* The toy has no save button: keep the state on disk once a minute. */
+  if (g.frames - g.last_save_frame >= 60 * FPS) {
+    g.last_save_frame = g.frames;
+    cl_write_save();
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Paradise / My Lab backend (Capybara)                                      */
+/* ------------------------------------------------------------------------- */
+
+static void key_cache_path(char *out, size_t n)
+{
+  snprintf(out, n, "%s/tamagotchi/keys/%08x.key", g.system_dir[0] ? g.system_dir : ".", (unsigned)g.dump_crc);
+}
+
+static int parse_key(const char *path, uint32_t *key)
+{
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  char s[32];
+  if (!read_file(path, &buf, &len))
+    return 0;
+  if (len >= sizeof(s))
+    len = sizeof(s) - 1;
+  memcpy(s, buf, len);
+  s[len] = 0;
+  free(buf);
+  *key = (uint32_t)strtoul(s, NULL, 16);
+  return 1;
+}
+
+static void pdz_start(uint32_t key, int has_key)
+{
+  uint8_t *save = NULL;
+  size_t save_len = 0;
+  uint32_t sz;
+
+  g.pdz = pdz_create(g.dump, g.dump_len, key, has_key);
+  if (!g.pdz) {
+    g.phase_pdz = PDZ_FAILED;
+    return;
+  }
+  free(g.dump);
+  g.dump = NULL;
+  {
+    /* Jade Forest moves its sound flag; like Capybara, recognise it by name. */
+    char lower[1024];
+    size_t i;
+    snprintf(lower, sizeof(lower), "%s", base_name(g.content_path));
+    for (i = 0; lower[i]; i++)
+      if (lower[i] >= 'A' && lower[i] <= 'Z')
+        lower[i] = (char)(lower[i] - 'A' + 'a');
+    pdz_set_jade_forest(g.pdz, strstr(lower, "jade") || strstr(lower, "forest"));
+  }
+
+  if (read_file(g.save_path, &save, &save_len)) {
+    if (pdz_restore(g.pdz, save, save_len, g.keep_time ? (uint64_t)time(NULL) : 0))
+      logf_(RETRO_LOG_INFO, "restored Paradise save (%s)", g.save_path);
+    free(save);
+  }
+  pdz_clock(g.pdz, (uint64_t)time(NULL));
+  g.saved_revision = pdz_flash_revision(g.pdz);
+  g.phase_pdz = PDZ_RUNNING;
+
+  sz = pdz_frame_size(g.pdz);
+  if ((sz & 0xFFFF) != g.w || (sz >> 16) != g.h) {
+    struct retro_game_geometry geo;
+    g.w = sz & 0xFFFF;
+    g.h = sz >> 16;
+    memset(&geo, 0, sizeof(geo));
+    geo.base_width = g.w;
+    geo.base_height = g.h;
+    geo.max_width = MAX_W;
+    geo.max_height = MAX_H;
+    geo.aspect_ratio = (float)g.w / (float)g.h;
+    environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geo);
+  }
+  if (pdz_is_my_lab(g.pdz))
+    snprintf(g.model, sizeof(g.model), "My Lab Tamagotchi");
+  fill(0);
+}
+
+static void pdz_write_save(void)
+{
+  size_t n;
+  uint8_t *buf;
+  uint64_t now = (uint64_t)time(NULL);
+  if (!g.pdz)
+    return;
+  n = pdz_save(g.pdz, now, NULL, 0);
+  buf = (uint8_t *)malloc(n);
+  if (!buf)
+    return;
+  pdz_save(g.pdz, now, buf, n);
+  write_file(g.save_path, buf, n);
+  free(buf);
+  g.saved_revision = pdz_flash_revision(g.pdz);
+}
+
+static int pdz_load(const uint8_t *data, size_t len)
+{
+  uint32_t key = 0;
+  char path[1100];
+  int have = 0;
+
+  if (!pdz_probe(data, len))
+    return 0;
+  g.be = BE_PARADISE;
+  snprintf(g.model, sizeof(g.model), "Tamagotchi Paradise");
+  g.dump = (uint8_t *)malloc(len);
+  if (!g.dump)
+    return 0;
+  memcpy(g.dump, data, len);
+  g.dump_len = len;
+  g.dump_crc = crc32_buf(data, len < (1u << 20) ? len : (1u << 20));
+  g.w = 128;
+  g.h = 128;
+  make_save_path("pdzsav");
+
+  if (!pdz_needs_key(data, len)) {
+    pdz_start(0, 0);
+    return g.phase_pdz != PDZ_FAILED;
+  }
+  /* 1. <rom>.key next to the ROM  2. cached key from an earlier search */
+  if (g.content_path[0]) {
+    snprintf(path, sizeof(path), "%s.key", g.content_path);
+    have = parse_key(path, &key) && pdz_key_works(data, len, key);
+  }
+  if (!have) {
+    key_cache_path(path, sizeof(path));
+    have = parse_key(path, &key) && pdz_key_works(data, len, key);
+  }
+  if (!have) {
+    /* 3. any key found earlier for another dump: devices often share one */
+    uint8_t *list = NULL;
+    size_t list_len = 0;
+    snprintf(path, sizeof(path), "%s/tamagotchi/keys/known.txt", g.system_dir[0] ? g.system_dir : ".");
+    if (read_file(path, &list, &list_len)) {
+      char *txt = (char *)realloc(list, list_len + 1), *line;
+      if (txt) {
+        txt[list_len] = 0;
+        for (line = strtok(txt, "\r\n"); line && !have; line = strtok(NULL, "\r\n")) {
+          key = (uint32_t)strtoul(line, NULL, 16);
+          have = pdz_key_works(data, len, key);
+        }
+        free(txt);
+      } else {
+        free(list);
+      }
+    }
+    if (have) {
+      char hex[16];
+      key_cache_path(path, sizeof(path));
+      snprintf(hex, sizeof(hex), "%08x\n", (unsigned)key);
+      write_file(path, hex, strlen(hex));
+    }
+  }
+  if (have) {
+    pdz_start(key, 1);
+    return g.phase_pdz != PDZ_FAILED;
+  }
+  /* 4. find it: runs in the background, the screen shows progress */
+  g.search = pdz_key_search_start(data, len, cpu_count());
+  g.search_started = time(NULL);
+  g.phase_pdz = PDZ_KEY_SEARCH;
+  osd("First boot: finding this Tamagotchi's device key (one time only)", 300);
+  return 1;
+}
+
+static void pdz_search_screen(uint64_t done)
+{
+  char line[48];
+  unsigned pct = (unsigned)(done * 100 / 0x100000000ull);
+  long secs = (long)(time(NULL) - g.search_started);
+  unsigned bar, x, y;
+  fill(rgb(0x18, 0x1C, 0x3A));
+  text_center(14, "TAMAGOTCHI", rgb(0xFF, 0x8C, 0xD8), 2);
+  text_center(32, "PARADISE", rgb(0x8C, 0xE0, 0xFF), 2);
+  text_center(56, "FIRST BOOT:", 0xFFFF, 1);
+  text_center(66, "FINDING DEVICE KEY", 0xFFFF, 1);
+  if (pct > 100)
+    pct = 100;
+  bar = (g.w - 20) * pct / 100;
+  for (y = 82; y < 92; y++)
+    for (x = 10; x < g.w - 10; x++)
+      g.fb[y * g.w + x] = x - 10 < bar ? rgb(0xFF, 0x8C, 0xD8) : rgb(0x40, 0x44, 0x70);
+  snprintf(line, sizeof(line), "%u%%  %lds", pct, secs);
+  text_center(98, line, 0xFFFF, 1);
+  text_center(112, "ONLY HAPPENS ONCE", rgb(0xA0, 0xA0, 0xC0), 1);
+}
+
+static void pdz_frame_run(void)
+{
+  uint8_t mask = 0;
+  int dir;
+
+  if (g.phase_pdz == PDZ_KEY_SEARCH) {
+    uint32_t key = 0;
+    uint64_t done = 0;
+    int r = pdz_key_search_poll(g.search, &key, &done);
+    if (r == 0) {
+      pdz_search_screen(done);
+      return;
+    }
+    pdz_key_search_free(g.search);
+    g.search = NULL;
+    if (r == 1) {
+      char path[1100], hex[16];
+      snprintf(path, sizeof(path), "%s/tamagotchi", g.system_dir);
+      mkdir_p(path);
+      snprintf(path, sizeof(path), "%s/tamagotchi/keys", g.system_dir);
+      mkdir_p(path);
+      key_cache_path(path, sizeof(path));
+      snprintf(hex, sizeof(hex), "%08x\n", (unsigned)key);
+      write_file(path, hex, strlen(hex));
+      {
+        FILE *known;
+        snprintf(path, sizeof(path), "%s/tamagotchi/keys/known.txt", g.system_dir);
+        known = fopen(path, "ab");
+        if (known) {
+          fputs(hex, known);
+          fclose(known);
+        }
+      }
+      logf_(RETRO_LOG_INFO, "device key %08x saved", (unsigned)key);
+      osd("Device key found and saved", 180);
+      pdz_start(key, 1);
+    } else {
+      g.phase_pdz = PDZ_FAILED;
+    }
+  }
+  if (g.phase_pdz == PDZ_FAILED) {
+    fill(rgb(0x30, 0, 0));
+    text_center(40, "THIS DUMP", 0xFFFF, 1);
+    text_center(52, "DID NOT BOOT", 0xFFFF, 1);
+    text_center(72, "CHECK THAT IT IS A", 0xFFFF, 1);
+    text_center(84, "FULL 16MB FLASH DUMP", 0xFFFF, 1);
+    return;
+  }
+
+  /* A, B, C like the toy (left, middle, right); X presses the dial. */
+  if (joy(RETRO_DEVICE_ID_JOYPAD_Y)) mask |= 1;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_B)) mask |= 2;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_A)) mask |= 4;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_X) || joy(RETRO_DEVICE_ID_JOYPAD_START)) mask |= 8;
+  pdz_buttons(g.pdz, mask);
+
+  /* Dial: L/R shoulder or d-pad left/right, one detent per press, repeats when held. */
+  dir = 0;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT) || joy(RETRO_DEVICE_ID_JOYPAD_UP))
+    dir = -1;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_R) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN))
+    dir = dir ? 0 : 1;
+  if (dir != g.prev_dial_dir) {
+    g.dial_hold = 0;
+    if (dir)
+      pdz_dial(g.pdz, dir);
+  } else if (dir && ++g.dial_hold > 24 && g.dial_hold % 8 == 0) {
+    pdz_dial(g.pdz, dir);
+  }
+  g.prev_dial_dir = dir;
+
+  pdz_clock(g.pdz, (uint64_t)time(NULL));
+  pdz_run(g.pdz, 1000000 / FPS);
+  pdz_frame(g.pdz, g.fb, sizeof(g.fb) / sizeof(g.fb[0]));
+  {
+    int16_t mono[AUDIO_FRAME];
+    size_t i, n = pdz_audio(g.pdz, mono, AUDIO_FRAME);
+    for (i = 0; i < n; i++)
+      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  }
+
+  /* The game writes its save to flash; mirror it to disk shortly after. */
+  if (pdz_flash_revision(g.pdz) != g.saved_revision) {
+    if (!g.revision_changed_frame)
+      g.revision_changed_frame = g.frames;
+    else if (g.frames - g.revision_changed_frame > 2 * FPS) {
+      pdz_write_save();
+      g.revision_changed_frame = 0;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* models we recognise but cannot run                                        */
+/* ------------------------------------------------------------------------- */
+
+static const char *unsupported_reason(const uint8_t *data, size_t len)
+{
+  if (len == 512 * 1024)
+    return "Tamagotchi Connection: not emulated yet";
+  if (len == 640 * 1024)
+    return "TamaTown Tama-Go: not emulated yet";
+  if (len >= 4 * 1024 * 1024)
+    return "Colour Tamagotchi (iD, P's, 4U, Meets/On, Smart, Pix): no working emulator exists yet";
+  (void)data;
+  return "Unrecognised Tamagotchi ROM";
+}
+
+/* ------------------------------------------------------------------------- */
+/* libretro API                                                              */
+/* ------------------------------------------------------------------------- */
+
+void retro_set_environment(retro_environment_t cb)
+{
+  static const struct retro_controller_description port[] = {
+    { "Tamagotchi", RETRO_DEVICE_JOYPAD },
+    { 0, 0 },
+  };
+  static const struct retro_controller_info ports[] = {
+    { port, 1 },
+    { NULL, 0 },
+  };
+  bool no_game = false;
+  environ_cb = cb;
+  cb(RETRO_ENVIRONMENT_SET_VARIABLES, option_defs);
+  cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)ports);
+  cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
+}
+
+void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+void retro_set_audio_sample(retro_audio_sample_t cb) { (void)cb; }
+void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_cb = cb; }
+void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
+void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
+
+void retro_init(void)
+{
+  struct retro_log_callback logging;
+  const char *dir = NULL;
+  memset(&g, 0, sizeof(g));
+  if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging))
+    log_cb = logging.log;
+  if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
+    snprintf(g.system_dir, sizeof(g.system_dir), "%s", dir);
+}
+
+void retro_deinit(void) {}
+
+unsigned retro_api_version(void) { return RETRO_API_VERSION; }
+
+void retro_get_system_info(struct retro_system_info *info)
+{
+  memset(info, 0, sizeof(*info));
+  info->library_name = CORE_NAME;
+  info->library_version = CORE_VERSION;
+  info->valid_extensions = "bin|b|rom";
+  info->need_fullpath = false;
+  info->block_extract = false;
+}
+
+void retro_get_system_av_info(struct retro_system_av_info *info)
+{
+  memset(info, 0, sizeof(*info));
+  info->geometry.base_width = g.w ? g.w : CL_W;
+  info->geometry.base_height = g.h ? g.h : CL_H;
+  info->geometry.max_width = MAX_W;
+  info->geometry.max_height = MAX_H;
+  info->geometry.aspect_ratio = (float)info->geometry.base_width / (float)info->geometry.base_height;
+  info->timing.fps = FPS;
+  info->timing.sample_rate = AUDIO_RATE;
+}
+
+void retro_set_controller_port_device(unsigned port, unsigned device) { (void)port; (void)device; }
+
+bool retro_load_game(const struct retro_game_info *game)
+{
+  enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_RGB565;
+  struct retro_input_descriptor desc[] = {
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "A (left button)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "B (middle button)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "C (right button)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "Dial press (Paradise)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Dial left (Paradise)" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Dial right (Paradise)" },
+    { 0, 0, 0, 0, NULL },
+  };
+  const uint8_t *data;
+  size_t len;
+  uint8_t *owned = NULL;
+
+  if (!game)
+    return false;
+  if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt))
+    return false;
+  environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+  read_options();
+  if (game->path)
+    snprintf(g.content_path, sizeof(g.content_path), "%s", game->path);
+
+  data = (const uint8_t *)game->data;
+  len = game->size;
+  if ((!data || !len) && game->path && read_file(game->path, &owned, &len))
+    data = owned;
+  if (!data || !len)
+    return false;
+
+  if (cl_load(data, len) || pdz_load(data, len)) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s", g.model);
+    logf_(RETRO_LOG_INFO, "loaded %s (%u bytes)", g.model, (unsigned)len);
+    if (g.be == BE_CLASSIC)
+      osd(msg, 180);
+    free(owned);
+    return true;
+  }
+  osd(unsupported_reason(data, len), 600);
+  logf_(RETRO_LOG_ERROR, "%s", unsupported_reason(data, len));
+  free(owned);
+  g.be = BE_NONE;
+  return false;
+}
+
+bool retro_load_game_special(unsigned t, const struct retro_game_info *i, size_t n)
+{
+  (void)t; (void)i; (void)n;
+  return false;
+}
+
+void retro_unload_game(void)
+{
+  if (g.be == BE_CLASSIC) {
+    cl_write_save();
+    tamalib_release();
+  } else if (g.be == BE_PARADISE) {
+    if (g.search)
+      pdz_key_search_free(g.search);
+    if (g.pdz) {
+      pdz_write_save();
+      pdz_destroy(g.pdz);
+    }
+    free(g.dump);
+  }
+  g.search = NULL;
+  g.pdz = NULL;
+  g.dump = NULL;
+  g.be = BE_NONE;
+}
+
+void retro_run(void)
+{
+  bool updated = false;
+  if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+    read_options();
+  input_poll_cb();
+  memset(g.audio, 0, sizeof(g.audio));
+
+  if (g.be == BE_CLASSIC)
+    cl_frame();
+  else if (g.be == BE_PARADISE)
+    pdz_frame_run();
+
+  g.frames++;
+  video_cb(g.fb, g.w, g.h, g.w * sizeof(uint16_t));
+  audio_batch_cb(g.audio, AUDIO_FRAME);
+}
+
+void retro_reset(void)
+{
+  if (g.be == BE_CLASSIC)
+    tamalib_reset();
+  else if (g.be == BE_PARADISE && g.pdz)
+    pdz_reset(g.pdz);
+}
+
+unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
+
+/* Save states: classic models only (Paradise keeps its own flash save). */
+size_t retro_serialize_size(void)
+{
+  return g.be == BE_CLASSIC ? 8 + cl_state_size() : 0;
+}
+
+bool retro_serialize(void *data, size_t size)
+{
+  if (g.be != BE_CLASSIC || size < retro_serialize_size())
+    return false;
+  memcpy(data, CL_MAGIC, 8);
+  cl_state_save((uint8_t *)data + 8);
+  return true;
+}
+
+bool retro_unserialize(const void *data, size_t size)
+{
+  if (g.be != BE_CLASSIC || size < retro_serialize_size() || memcmp(data, CL_MAGIC, 8))
+    return false;
+  cl_state_load((const uint8_t *)data + 8);
+  return true;
+}
+
+void *retro_get_memory_data(unsigned id)
+{
+  if (g.be == BE_CLASSIC && id == RETRO_MEMORY_SYSTEM_RAM)
+    return cpu_get_state()->memory;
+  return NULL;
+}
+
+size_t retro_get_memory_size(unsigned id)
+{
+  if (g.be == BE_CLASSIC && id == RETRO_MEMORY_SYSTEM_RAM)
+    return MEM_BUFFER_SIZE;
+  return 0;
+}
+
+void retro_cheat_reset(void) {}
+void retro_cheat_set(unsigned i, bool e, const char *c) { (void)i; (void)e; (void)c; }
