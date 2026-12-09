@@ -8,11 +8,12 @@ picks the right emulator:
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
+| Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
 Not supported, because no working emulator exists for them yet: Connection
 V1-V6 (a different chip from the Tama-Go), iD/iDL, P's, 4U, m!x, Meets/On,
-Smart, Pix. The core tells you so if you
+Smart. The core tells you so if you
 load one.
 
 ## Folder layout
@@ -38,6 +39,7 @@ ROMs/Tamagotchi/                            (anywhere you like)
 ├── TamagotchiAngel.bin
 ├── tamamot.bin
 ├── tamago.bin
+├── tamapix.zip                             (MAME-style zip works as is)
 ├── Tamagotchi_Paradise_Water.bin
 ├── Tamagotchi_Paradise_Water.bin.key       (optional, see below)
 └── ...

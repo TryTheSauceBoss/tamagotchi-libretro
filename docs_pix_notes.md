@@ -1,9 +1,9 @@
 # Tamagotchi Pix bring-up notes
 
-Status: the Pix firmware (`25q64.u5`, unencrypted Sonix SNC7320 load table)
-boots through its RTOS start-up and reaches the FreeRTOS idle loop on
-Capybara's Cortex-M model. Nothing is shown yet: the picture comes from a
-display compositor that is not modelled.
+Status: the firmware boots, the sprite engine is rendered and the three
+buttons work: continue/reset menu, clock check, the pet scene and the status
+screen all show. No sound, camera or touch yet; affine (rotated or scaled)
+sprites and any background layers are not modelled.
 
 What was needed so far:
 
@@ -22,9 +22,21 @@ What was needed so far:
   comes from Capybara's test tick: SONIX_TIC=4:96000. The real source is not
   identified yet.
 
-Next: the display compositor (0x4005_0000 registers, LUTs at 0x4005_1000 and
-0x4005_1400, layer/sprite memory at 0x4005_4000-0x4005_7FFF, frame size
-0x80 x 0x80 at 0x80/0x84) and the touch/buttons.
+Display engine (as far as known, see `PixBoard::render`):
+
+- Sprite table, 256 x 8 bytes at 0x4005_6800 (the game copies a shadow from
+  0x1801_002C each frame); affine parameters follow (64 x 16 bytes, unused yet).
+- Palettes at 0x4005_4800: 16-colour banks of BGR555, bit 15 = transparent.
+- Character RAM at the address in register 0x4C (0x1801_8000), sprite data
+  linear, LSB-first, at number x sprite size in bytes.
+- Entry: w0 number; w1 X from centre (sign in w3 bit 6); w2 Y upward from
+  centre, height code bits 10-12, width code bits 13-15 (8 << code);
+  w3 depth bits 0-1 (2/4/8 bpp), palette bits 8-11, visible bit 15.
+
+Buttons: GPIO port 2 pins 0-2, read through bit-band, high while pressed.
+
+Next: sound, touch, affine sprites, the real 1 ms tick source, register 0x6C
+(probably fade level) and 0x74 (effects).
 
 Tool: `paradise/examples/pix.rs` traces the boot (STOPAT, WATCH, LOGPAGE,
 FORCE, DUMP, HEAPWALK, RAWDUMP environment variables).

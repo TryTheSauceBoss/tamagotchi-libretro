@@ -622,6 +622,10 @@ static void pdz_start(uint32_t key, int has_key)
   }
   if (pdz_is_my_lab(g.pdz))
     snprintf(g.model, sizeof(g.model), "My Lab Tamagotchi");
+  if (pdz_is_pix(g.pdz)) {
+    snprintf(g.model, sizeof(g.model), "Tamagotchi Pix (experimental)");
+    osd("Tamagotchi Pix: experimental, buttons and sound not working yet", 300);
+  }
   fill(0);
 }
 
@@ -806,6 +810,21 @@ static void pdz_frame_run(void)
   g.prev_dial_dir = dir;
 
   pdz_clock(g.pdz, (uint64_t)time(NULL));
+  {
+    /* Wall clock for the Pix RTC chip, in local time. */
+    time_t now = time(NULL);
+    struct tm lt, ut;
+#ifdef _WIN32
+    localtime_s(&lt, &now);
+    gmtime_s(&ut, &now);
+#else
+    localtime_r(&now, &lt);
+    gmtime_r(&now, &ut);
+#endif
+    lt.tm_isdst = 0;
+    ut.tm_isdst = 0;
+    pdz_set_wall(g.pdz, (int64_t)now, (int32_t)difftime(mktime(&lt), mktime(&ut)));
+  }
   pdz_run(g.pdz, 1000000 / FPS);
   pdz_frame(g.pdz, g.fb, sizeof(g.fb) / sizeof(g.fb[0]));
   {
@@ -1001,7 +1020,7 @@ void retro_get_system_info(struct retro_system_info *info)
   memset(info, 0, sizeof(*info));
   info->library_name = CORE_NAME;
   info->library_version = CORE_VERSION;
-  info->valid_extensions = "bin|b|rom";
+  info->valid_extensions = "bin|b|rom|u5";
   info->need_fullpath = false;
   info->block_extract = false;
 }

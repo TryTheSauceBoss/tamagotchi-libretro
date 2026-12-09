@@ -53,6 +53,9 @@ pub struct Paradise {
     bus: MemoryBus,
     periph: Peripherals,
     my_lab: bool,
+    /// Tamagotchi Pix (different board, sprite display engine).
+    pix: bool,
+    pix_clock: Option<pix::Clock>,
     /// Buttons currently held (bit 0 A, 1 B, 2 C, 3 dial press).
     held: u8,
     /// Buttons that woke the console; ignored until released.
@@ -111,6 +114,15 @@ impl Paradise {
     }
 
     fn pin(&self, id: u32) -> u32 {
+        if self.pix {
+            // Pix buttons: polled on GPIO port 2 (pins found by experiment).
+            return match id {
+                PIN_A => std::env::var("PIX_A").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(0x20),
+                PIN_B => std::env::var("PIX_B").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(0x21),
+                PIN_C => std::env::var("PIX_C").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(0x22),
+                _ => 0xFF,
+            };
+        }
         if !self.my_lab {
             return id;
         }
@@ -130,7 +142,9 @@ impl Paradise {
             2 => &mut self.periph.port2,
             _ => return,
         };
-        if low {
+        // Pix buttons read high while pressed.
+        let pull_low = if self.pix { !low } else { low };
+        if pull_low {
             port.appuyer(id & 0xF);
         } else {
             port.relacher(id & 0xF);
@@ -323,6 +337,9 @@ impl Paradise {
             }
             self.tick_dial();
             let before = self.cpu.cycles;
+            if self.pix && before & 0x3FF < 8 {
+                if let Some(e) = self.bus.ext_mmio.as_mut() { e.tick(before); }
+            }
             match self.cpu.step(&mut self.bus, &mut self.periph) {
                 StepResult::Ok(_) => {}
                 _ => {
@@ -535,6 +552,8 @@ pub unsafe extern "C" fn pdz_create(data: *const u8, len: usize, key: u32, has_k
         bus,
         periph,
         my_lab,
+        pix: false,
+        pix_clock: None,
         held: 0,
         suppress: 0,
         dial: VecDeque::new(),
@@ -556,6 +575,9 @@ pub unsafe extern "C" fn pdz_create(data: *const u8, len: usize, key: u32, has_k
         sample_debt: 0.0,
         audio: Vec::new(),
     };
+    if !image.was_encrypted && buf.starts_with(b"SNC7320") && len <= 8 << 20 {
+        make_pix_board(&mut m);
+    }
     m.replace_battery();
     m.reset();
     Box::into_raw(Box::new(m))
@@ -654,6 +676,14 @@ pub unsafe extern "C" fn pdz_frame(m: *mut Paradise, out: *mut u16, capacity: us
     let Some(m) = m.as_mut() else { return 0 };
     if out.is_null() {
         return 0;
+    }
+    if m.pix {
+        if capacity < 128 * 128 {
+            return 0;
+        }
+        let frame = slice::from_raw_parts_mut(out, 128 * 128);
+        bringup::render_pix(m, frame);
+        return 1;
     }
     let d = &mut m.periph.display;
     let n = d.width * d.height;
@@ -833,6 +863,37 @@ pub fn pdz_debug(m: &Paradise) -> String {
         m.periph.display.is_enabled, m.periph.display.width, m.periph.display.height, m.periph.display.trames)
 }
 
+/// Fits the Tamagotchi Pix board: 8 MB PSRAM, its peripherals, 1 ms tick on IRQ 4.
+fn make_pix_board(m: &mut Paradise) {
+    m.pix = true;
+    m.bus.ext_ram = vec![0; 8 << 20];
+    let clock: pix::Clock = std::sync::Arc::new(std::sync::Mutex::new((0i64, 0i64)));
+    m.bus.ext_mmio = Some(Box::new(pix::PixBoard::new(clock.clone())));
+    m.pix_clock = Some(clock);
+    // The firmware's millisecond tick. Its real source is not identified yet.
+    m.periph.tic.irq = 4;
+    m.periph.tic.periode = CYCLES_PAR_SECONDE / 1000;
+    m.periph.display.width = 128;
+    m.periph.display.height = 128;
+    // Buttons idle low.
+    for pin in 0..3 {
+        m.periph.port2.appuyer(pin);
+    }
+}
+
+/// Sets the host time and UTC offset the Pix RTC chip reports.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_set_wall(m: *mut Paradise, unix: i64, utc_offset: i32) {
+    if let Some(c) = m.as_ref().and_then(|m| m.pix_clock.as_ref()) {
+        *c.lock().unwrap() = (unix, utc_offset as i64);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pdz_is_pix(m: *const Paradise) -> i32 {
+    m.as_ref().map_or(0, |m| m.pix as i32)
+}
+
 /// Bring-up helpers for new Sonix models (used by examples, not by the core).
 pub mod bringup {
     use super::*;
@@ -840,9 +901,21 @@ pub mod bringup {
 
     /// Fits the Pix board: 8 MB PSRAM and the extra peripherals.
     pub fn make_pix(m: &mut Paradise) {
-        m.bus.ext_ram = vec![0; 8 << 20];
-        let clock = std::sync::Arc::new(std::sync::Mutex::new((1_765_300_000i64, 0i64)));
-        m.bus.ext_mmio = Some(Box::new(crate::pix::PixBoard::new(clock)));
+        if !m.pix {
+            super::make_pix_board(m);
+        }
+    }
+
+    pub fn render_pix(m: &mut Paradise, out: &mut [u16]) {
+        let Some(board) = m.bus.ext_mmio.as_ref().and_then(|e| e.as_any().downcast_ref::<crate::pix::PixBoard>()) else { return };
+        let sram = &m.bus.sram.data;
+        let ext = &m.bus.ext_ram;
+        let rd = |a: u32| -> u8 {
+            if (0x1800_0000..0x1808_0000).contains(&a) { sram.get((a - 0x1800_0000) as usize).copied().unwrap_or(0) }
+            else if a >= 0x3000_0000 { ext.get((a - 0x3000_0000) as usize).copied().unwrap_or(0) }
+            else { 0 }
+        };
+        board.render(&rd, out);
     }
 
     pub fn pix_board(m: &mut Paradise) -> Option<&crate::pix::PixBoard> {
@@ -878,7 +951,7 @@ pub mod bringup {
         for n in 0..max {
             let pc = m.cpu.regs.pc;
             if m.cpu.regs.lr != last_lr { last_lr = m.cpu.regs.lr; calls.push_back((pc, last_lr)); if calls.len() > 40 { calls.pop_front(); } }
-            if let Some(w) = WATCH.with(|w| w.get()) { if pc == w { let r = &m.cpu.regs; eprintln!("WATCH {:x} r0={:x} r1={:x} r2={:x} r3={:x} lr={:x}", pc, r.r[0], r.r[1], r.r[2], r.r[3], r.lr); } }
+            if let Some(w) = WATCH.with(|w| w.get()) { if pc == w { let r = &m.cpu.regs; let (r0, r1, r2, r3, lr) = (r.r[0], r.r[1], r.r[2], r.r[3], r.lr); let mut mem = String::new(); if std::env::var("WATCHMEM").is_ok() { for k in 0..20 { mem += &format!("{:02x}", m.bus.read_u8(r1 + k, &mut m.periph, &m.cpu.nvic)); } } eprintln!("WATCH {:x} r0={:x} r1={:x} r2={:x} r3={:x} lr={:x} [r1]={}", pc, r0, r1, r2, r3, lr, mem); } }
             if Some(pc) == stop_at {
                 let c: Vec<String> = calls.iter().map(|(p, l)| format!("{:x}<-{:x}", p, l)).collect();
                 return (format!("STOPAT {:#x} after {} instr lr={:#x}\ncalls: {}", pc, n, m.cpu.regs.lr, c.join(" ")), ring.into());

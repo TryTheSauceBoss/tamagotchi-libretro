@@ -7,6 +7,7 @@ fn main() {
         let m = &mut *pdz_create(d.as_ptr(), d.len(), 0, 0);
         bringup::make_pix(m);
         if let Ok(f) = std::env::var("FORCE") { for kv in f.split(',') { let mut it = kv.split('='); let a = u32::from_str_radix(it.next().unwrap(), 16).unwrap(); let v = u32::from_str_radix(it.next().unwrap(), 16).unwrap(); bringup::machine(m).1.mmio_trace.forcees.insert(a, v); } }
+        if std::env::var("LOGW").is_ok() { bringup::machine(m).1.mmio_trace.log_ecritures_seules = true; }
         if let Ok(pg) = std::env::var("LOGPAGE") { bringup::machine(m).1.mmio_trace.log_page = Some(u32::from_str_radix(&pg, 16).unwrap()); }
         let (res, ring) = bringup::run_traced(m, max);
         println!("{}", res);
@@ -21,13 +22,14 @@ fn main() {
             let log = b.panel_log();
             let cmds: Vec<String> = log.iter().filter(|(d, _)| !d).map(|(_, v)| format!("{:02x}", v)).collect();
             println!("PANEL {} bytes, {} commands: {}", log.len(), cmds.len(), cmds.iter().take(60).cloned().collect::<Vec<_>>().join(" "));
+            for l in b.i2c_log().iter().take(20) { println!("I2C {}", l); }
             let r = b.lcd_regs();
             let mut s = String::from("LCDREGS");
             for i in 0..0x40 { if r[i] != 0 { s += &format!(" {:02x}={:x}", i * 4, r[i]); } }
             println!("{}", s);
         }
-        if let Ok(spec) = std::env::var("RAWDUMP") { let mut it = spec.split(':'); let a = u32::from_str_radix(it.next().unwrap(), 16).unwrap(); let n: u32 = it.next().unwrap().parse().unwrap(); let f = it.next().unwrap();
-            let (c, b, p) = bringup::machine(m); let mut v = Vec::with_capacity(n as usize); for i in 0..n { v.push(b.read_u8(a + i, p, &c.nvic)); } std::fs::write(f, v).unwrap(); }
+        if let Ok(all) = std::env::var("RAWDUMP") { for spec in all.split(',') { let mut it = spec.split(':'); let a = u32::from_str_radix(it.next().unwrap(), 16).unwrap(); let n: u32 = it.next().unwrap().parse().unwrap(); let f = it.next().unwrap();
+            let (c, b, p) = bringup::machine(m); let mut v = Vec::with_capacity(n as usize); for i in 0..n { v.push(b.read_u8(a + i, p, &c.nvic)); } std::fs::write(f, v).unwrap(); } }
         let r = &bringup::machine(m).0.regs;
         println!("regs r0-r12 {:x?} sp={:#x} lr={:#x}", &r.r[..13], r.get_sp(), r.lr);
         println!("last pcs: {:x?}", &ring);

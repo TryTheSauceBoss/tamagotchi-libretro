@@ -180,8 +180,84 @@ pub struct PixBoard {
 }
 
 impl PixBoard {
+    pub fn i2c_log(&self) -> &[String] {
+        &self.i2c.log
+    }
+
     pub fn lcd_regs(&self) -> &[u32] {
         &self.lcd.regs
+    }
+
+    fn lcd_u16(&self, addr: u32) -> u16 {
+        let off = addr - LCD_BASE;
+        let w = self.lcd.regs[(off / 4) as usize];
+        (w >> ((off & 2) * 8)) as u16
+    }
+
+    /// Composes the 128x128 frame from the sprite table, palettes and the
+    /// character RAM, the way the Pix display engine does (as far as known).
+    ///
+    /// Sprite entry (8 bytes at 0x4005_6800): w0 character number;
+    /// w1 bits 0-9 X offset from the screen centre (sign in w3 bit 6);
+    /// w2 bits 0-9 Y offset upward from the centre, bits 10-12 height code,
+    /// bits 13-15 width code (size = 8 << code); w3 bits 0-1 colour depth
+    /// (0: 2 bpp, 1: 4 bpp, 2: 8 bpp), bits 8-11 palette, bit 15 visible.
+    /// Pixels are packed LSB-first, rows of `width` pixels, and a sprite's
+    /// data starts at character RAM + number * its size in bytes. Palettes
+    /// (0x4005_4800) hold BGR555 colours, bit 15 = transparent.
+    pub fn render(&self, char_ram: &dyn Fn(u32) -> u8, out: &mut [u16]) {
+        let backdrop = 0xFFFFu16;
+        out.iter_mut().for_each(|p| *p = backdrop);
+        let char_base = self.lcd.regs[0x4C / 4];
+        let (cx, cy) = (64i32, 64i32);
+        for i in 0..256u32 {
+            let e = 0x4005_6800 + i * 8;
+            let (chr, w1, w2, w3) = (self.lcd_u16(e), self.lcd_u16(e + 2), self.lcd_u16(e + 4), self.lcd_u16(e + 6));
+            if w3 & 0x8000 == 0 {
+                continue;
+            }
+            let mut x = (w1 & 0x3FF) as i32;
+            if w3 & 0x40 != 0 {
+                x -= 1024;
+            }
+            let mut y = (w2 & 0x3FF) as i32;
+            if y >= 512 {
+                y -= 1024;
+            }
+            let h = 8i32 << ((w2 >> 10) & 7);
+            let w = 8i32 << (w2 >> 13);
+            let bpp = match w3 & 3 { 0 => 2, 1 => 4, _ => 8 };
+            let pal = ((w3 >> 8) & 15) as u32;
+            let bytes = (w * h * bpp / 8) as u32;
+            let base = char_base.wrapping_add(chr as u32 * bytes);
+            let sx = cx + x - w / 2;
+            let sy = cy - y - h / 2;
+            for yy in 0..h {
+                let py = sy + yy;
+                if !(0..128).contains(&py) {
+                    continue;
+                }
+                for xx in 0..w {
+                    let px = sx + xx;
+                    if !(0..128).contains(&px) {
+                        continue;
+                    }
+                    let bit = ((yy * w + xx) * bpp) as u32;
+                    let byte = char_ram(base + bit / 8);
+                    let v = (byte >> (bit % 8)) as u32 & ((1u32 << bpp) - 1);
+                    let idx = if bpp < 8 { pal * 16 + v } else { pal * 256 + v };
+                    let col = self.lcd_u16(0x4005_4800 + idx * 2);
+                    if col & 0x8000 != 0 {
+                        continue;
+                    }
+                    // BGR555 to RGB565
+                    let r = (col & 31) as u16;
+                    let g = ((col >> 5) & 31) as u16;
+                    let b = ((col >> 10) & 31) as u16;
+                    out[(py * 128 + px) as usize] = (r << 11) | (g << 6) | (g >> 4) | b;
+                }
+            }
+        }
     }
     pub fn panel_log(&self) -> &[(bool, u8)] {
         &self.lcd.panel_log

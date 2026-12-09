@@ -30,5 +30,7 @@ uint64_t pdz_flash_revision(const Paradise *m);
 void pdz_reset(Paradise *m);
 void pdz_set_jade_forest(Paradise *m, int32_t jade);
 size_t pdz_audio(Paradise *m, int16_t *out, size_t max);
+void pdz_set_wall(Paradise *m, int64_t unix_time, int32_t utc_offset);
+int32_t pdz_is_pix(const Paradise *m);
 
 #endif
