@@ -30,6 +30,6 @@ disk_control = "false"
 is_experimental = "false"
 
 firmware_count = 0
-notes = "(!) Classic models: P1, P2, Angel, Mothra and other Epson E0C6S46/S48 ROMs.|(!) Tamagotchi Paradise and My Lab: raw 16 MB flash dumps. The first boot of each dump searches for its device key (one time, a few minutes); the key is cached in system/tamagotchi/keys/.|(!) Saves are written automatically to the saves folder."
+notes = "(!) Classic models: P1, P2, Angel, Mothra and other Epson E0C6S46/S48 ROMs.|(!) TamaTown Tama-Go: 640 KB ROM.|(!) Tamagotchi Paradise and My Lab: raw 16 MB flash dumps. The first boot of each dump searches for its device key (one time, a few minutes); the key is cached in system/tamagotchi/keys/.|(!) Saves are written automatically to the saves folder."
 
 description = "Multi-model Tamagotchi core. Picks the emulator from the ROM: TamaLIB for first-generation models, Capybara's SNC73410 models for Tamagotchi Paradise and My Lab."

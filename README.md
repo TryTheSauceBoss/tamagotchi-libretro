@@ -7,10 +7,12 @@ picks the right emulator:
 |---|---|---|
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
+| TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
 Not supported, because no working emulator exists for them yet: Connection
-V1-V6, iD/iDL, P's, 4U, m!x, Meets/On, Smart, Pix. The core tells you so if you
+V1-V6 (a different chip from the Tama-Go), iD/iDL, P's, 4U, m!x, Meets/On,
+Smart, Pix. The core tells you so if you
 load one.
 
 ## Folder layout
@@ -27,6 +29,7 @@ RetroArch/
 │   └── tamagotchi/keys/<id>.key            (created automatically, Paradise/My Lab only)
 └── saves/
     ├── <rom name>.tama                     (classic models)
+    ├── <rom name>.tgo                      (Tama-Go, includes its EEPROM)
     └── <rom name>.pdzsav                   (Paradise / My Lab)
 
 ROMs/Tamagotchi/                            (anywhere you like)
@@ -34,6 +37,7 @@ ROMs/Tamagotchi/                            (anywhere you like)
 ├── TamagotchiP2.bin
 ├── TamagotchiAngel.bin
 ├── tamamot.bin
+├── tamago.bin
 ├── Tamagotchi_Paradise_Water.bin
 ├── Tamagotchi_Paradise_Water.bin.key       (optional, see below)
 └── ...
@@ -65,13 +69,14 @@ it, as if you put a fresh battery in.
 
 ## Saves and time
 
-The pet is saved automatically: classic models once a minute and on exit,
-Paradise whenever the game writes its own save. RetroArch save states also
-work for classic models.
+The pet is saved automatically: classic models and the Tama-Go once a minute
+and on exit, Paradise whenever the game writes its own save. RetroArch save
+states also work for classic models and the Tama-Go.
 
 Core option **Keep time running while closed** (on by default): when you come
 back, the time you were away is applied, like a real toy sitting on a shelf
-(capped at 7 days for classic models). Turn it off if you want time to stop
+(capped at 7 days for classic models and the Tama-Go; a long absence takes a
+little while to catch up, shown on screen). Turn it off if you want time to stop
 when RetroArch is closed.
 
 ## Building
@@ -84,4 +89,8 @@ Artifacts. Locally: `make` (needs a C compiler and Rust).
 
 - TamaLIB, Copyright (C) 2021 Jean-Christophe Rona, GPLv2 or later (`deps/tamalib`)
 - Capybara, Copyright (C) 2026 infinition, GPLv3 (`third_party/capybara`, unmodified)
+- 6502 CPU and Tama-Go hardware model (`src/m6502.c`, `src/tamago.c`): written
+  for this core, GPLv3. The 6502 passes Klaus Dormann's functional test. The
+  Tama-Go register behaviour follows Sprite_tm's TamaEmu research; none of
+  TamaEmu's code is used.
 - This core: GPLv3. No ROMs, keys or Bandai assets are included.

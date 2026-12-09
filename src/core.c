@@ -34,6 +34,7 @@
 #include "font.h"
 #include "icons.h"
 #include "paradise.h"
+#include "tamago.h"
 
 #define CORE_NAME    "Tamagotchi"
 #define CORE_VERSION "1.0.0"
@@ -58,7 +59,7 @@ static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
-enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE };
+enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE, BE_TAMAGO };
 enum pdz_phase { PDZ_KEY_SEARCH, PDZ_RUNNING, PDZ_FAILED };
 
 static struct {
@@ -88,6 +89,9 @@ static struct {
   double tick_frac;
   uint64_t catchup_ticks; /* emulated ticks still owed for time spent closed */
   unsigned last_save_frame;
+
+  /* tama-go */
+  uint64_t tg_catchup; /* system ticks owed for time spent closed */
 
   /* paradise */
   Paradise *pdz;
@@ -822,6 +826,120 @@ static void pdz_frame_run(void)
   }
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* TamaTown Tama-Go backend (own 6502 + GeneralPlus hardware model)          */
+/* ------------------------------------------------------------------------- */
+
+#define TG_MAGIC_FILE "TAMATG01"
+#define TG_SCALE 4
+#define TG_ICON_H 18
+
+static const char *const tg_icon_names[TG_ICONS] = {
+  "INFO", "FOOD", "TOILET", "DOOR", "FIGURE", "TRAIN", "MEDIC", "IR", "ALBUM", "!"
+};
+
+static void tg_write_save(void)
+{
+  size_t n = tg_state_size();
+  uint8_t *buf = (uint8_t *)malloc(16 + n);
+  uint64_t now = (uint64_t)time(NULL);
+  if (!buf)
+    return;
+  memcpy(buf, TG_MAGIC_FILE, 8);
+  memcpy(buf + 8, &now, 8);
+  tg_state_save(buf + 16);
+  write_file(g.save_path, buf, 16 + n);
+  free(buf);
+}
+
+static void tg_read_save(void)
+{
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  uint64_t saved, now = (uint64_t)time(NULL);
+  if (!read_file(g.save_path, &buf, &len))
+    return;
+  if (len >= 16 && !memcmp(buf, TG_MAGIC_FILE, 8) && tg_state_load(buf + 16, len - 16)) {
+    memcpy(&saved, buf + 8, 8);
+    if (g.keep_time && now > saved) {
+      uint64_t away = now - saved;
+      if (away > 7 * 24 * 3600)
+        away = 7 * 24 * 3600;
+      g.tg_catchup = away * (uint64_t)TG_FCPU;
+    }
+    logf_(RETRO_LOG_INFO, "restored Tama-Go save (%s)", g.save_path);
+  }
+  free(buf);
+}
+
+static int tgo_load(const uint8_t *data, size_t len)
+{
+  if (!tg_probe(data, len) || !tg_init(data, len))
+    return 0;
+  g.be = BE_TAMAGO;
+  snprintf(g.model, sizeof(g.model), "TamaTown Tama-Go");
+  g.w = TG_LCD_W * TG_SCALE;
+  g.h = TG_ICON_H + TG_LCD_H * TG_SCALE + TG_ICON_H;
+  make_save_path("tgo");
+  tg_read_save();
+  return 1;
+}
+
+static uint16_t mix565(uint16_t a, uint16_t b, unsigned num, unsigned den)
+{
+  unsigned ra = a >> 11, ga = (a >> 5) & 63, ba = a & 31;
+  unsigned rb = b >> 11, gb = (b >> 5) & 63, bb = b & 31;
+  unsigned r = (ra * (den - num) + rb * num) / den;
+  unsigned gg = (ga * (den - num) + gb * num) / den;
+  unsigned bl = (ba * (den - num) + bb * num) / den;
+  return (uint16_t)((r << 11) | (gg << 5) | bl);
+}
+
+static void tgo_frame(void)
+{
+  uint8_t pix[TG_LCD_H][TG_LCD_W], icons[TG_ICONS];
+  uint16_t shade[4];
+  unsigned x, y, sx, sy, i, mask = 0;
+
+  if (joy(RETRO_DEVICE_ID_JOYPAD_Y) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) mask |= 1;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_B) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) mask |= 2;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) mask |= 4;
+
+  if (g.tg_catchup) {
+    tg_set_buttons(0);
+    g.tg_catchup -= tg_run_budget(g.tg_catchup, 12);
+  }
+  tg_set_buttons(mask);
+  tg_run(TG_FCPU / FPS);
+
+  tg_lcd(pix, icons);
+  for (i = 0; i < 4; i++)
+    shade[i] = mix565(g.lcd_off, g.lcd_on, i, 3);
+  fill(g.lcd_bg);
+  for (y = 0; y < TG_LCD_H; y++)
+    for (x = 0; x < TG_LCD_W; x++)
+      for (sy = 0; sy < TG_SCALE - 1; sy++)
+        for (sx = 0; sx < TG_SCALE - 1; sx++)
+          g.fb[(TG_ICON_H + y * TG_SCALE + sy) * g.w + x * TG_SCALE + sx] = shade[pix[y][x]];
+  for (i = 0; i < TG_ICONS; i++) {
+    const char *name = tg_icon_names[i];
+    int w = (int)strlen(name) * 6 - 1;
+    int cx = 19 + (int)(i % 5) * 38;
+    int top = i < 5 ? 5 : TG_ICON_H + TG_LCD_H * TG_SCALE + 5;
+    text(cx - w / 2, top, name, icons[i] ? g.lcd_on : g.lcd_off, 1);
+  }
+  if (g.tg_catchup) {
+    char line[32];
+    snprintf(line, sizeof(line), "CATCHING UP %luH", (unsigned long)(g.tg_catchup / TG_FCPU / 3600));
+    text_center(TG_ICON_H + 2, line, g.lcd_on, 1);
+  }
+  if (g.frames - g.last_save_frame >= 60 * FPS) {
+    g.last_save_frame = g.frames;
+    tg_write_save();
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* models we recognise but cannot run                                        */
 /* ------------------------------------------------------------------------- */
@@ -829,9 +947,7 @@ static void pdz_frame_run(void)
 static const char *unsupported_reason(const uint8_t *data, size_t len)
 {
   if (len == 512 * 1024)
-    return "Tamagotchi Connection: not emulated yet";
-  if (len == 640 * 1024)
-    return "TamaTown Tama-Go: not emulated yet";
+    return "Tamagotchi Connection: not emulated yet (different chip from the Tama-Go)";
   if (len >= 4 * 1024 * 1024)
     return "Colour Tamagotchi (iD, P's, 4U, Meets/On, Smart, Pix): no working emulator exists yet";
   (void)data;
@@ -936,11 +1052,11 @@ bool retro_load_game(const struct retro_game_info *game)
   if (!data || !len)
     return false;
 
-  if (cl_load(data, len) || pdz_load(data, len)) {
+  if (cl_load(data, len) || tgo_load(data, len) || pdz_load(data, len)) {
     char msg[96];
     snprintf(msg, sizeof(msg), "%s", g.model);
     logf_(RETRO_LOG_INFO, "loaded %s (%u bytes)", g.model, (unsigned)len);
-    if (g.be == BE_CLASSIC)
+    if (g.be != BE_PARADISE)
       osd(msg, 180);
     free(owned);
     return true;
@@ -963,6 +1079,9 @@ void retro_unload_game(void)
   if (g.be == BE_CLASSIC) {
     cl_write_save();
     tamalib_release();
+  } else if (g.be == BE_TAMAGO) {
+    tg_write_save();
+    tg_deinit();
   } else if (g.be == BE_PARADISE) {
     if (g.search)
       pdz_key_search_free(g.search);
@@ -988,6 +1107,8 @@ void retro_run(void)
 
   if (g.be == BE_CLASSIC)
     cl_frame();
+  else if (g.be == BE_TAMAGO)
+    tgo_frame();
   else if (g.be == BE_PARADISE)
     pdz_frame_run();
 
@@ -1000,6 +1121,8 @@ void retro_reset(void)
 {
   if (g.be == BE_CLASSIC)
     tamalib_reset();
+  else if (g.be == BE_TAMAGO)
+    tg_reset();
   else if (g.be == BE_PARADISE && g.pdz)
     pdz_reset(g.pdz);
 }
@@ -1009,11 +1132,20 @@ unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 /* Save states: classic models only (Paradise keeps its own flash save). */
 size_t retro_serialize_size(void)
 {
-  return g.be == BE_CLASSIC ? 8 + cl_state_size() : 0;
+  if (g.be == BE_CLASSIC)
+    return 8 + cl_state_size();
+  if (g.be == BE_TAMAGO)
+    return 8 + tg_state_size();
+  return 0;
 }
 
 bool retro_serialize(void *data, size_t size)
 {
+  if (g.be == BE_TAMAGO && size >= retro_serialize_size()) {
+    memcpy(data, TG_MAGIC_FILE, 8);
+    tg_state_save((uint8_t *)data + 8);
+    return true;
+  }
   if (g.be != BE_CLASSIC || size < retro_serialize_size())
     return false;
   memcpy(data, CL_MAGIC, 8);
@@ -1023,6 +1155,9 @@ bool retro_serialize(void *data, size_t size)
 
 bool retro_unserialize(const void *data, size_t size)
 {
+  if (g.be == BE_TAMAGO)
+    return size >= retro_serialize_size() && !memcmp(data, TG_MAGIC_FILE, 8)
+        && tg_state_load((const uint8_t *)data + 8, size - 8);
   if (g.be != BE_CLASSIC || size < retro_serialize_size() || memcmp(data, CL_MAGIC, 8))
     return false;
   cl_state_load((const uint8_t *)data + 8);
