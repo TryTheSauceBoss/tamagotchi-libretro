@@ -522,6 +522,9 @@ static void bus_wr8(void *u, uint32_t a, uint8_t v)
   if (a == LCD_BASE + 1) { lcd_data(v); return; }
   if (a - IO_BASE < IO_SIZE) { io_write(a - IO_BASE, v, 1); return; }
   if (a - FLASH_BASE < FLASH_SIZE) { flash_write((a - FLASH_BASE) & ~1u, v); return; }
+#ifdef CO_DEBUG
+  { static int n; if (n++ < 50) fprintf(stderr, "drop w8 %07X<-%X pc=%07X\n", a, v, s.cpu.pc); }
+#endif
   (void)dummy;
 }
 
@@ -535,6 +538,9 @@ static void bus_wr16(void *u, uint32_t a, uint16_t v)
   if (a == LCD_BASE) { lcd_cmd((uint8_t)v); lcd_data((uint8_t)(v >> 8)); return; }
   if (a - IO_BASE < IO_SIZE) { io_write(a - IO_BASE, v, 2); return; }
   if (a - FLASH_BASE < FLASH_SIZE) { flash_write(a - FLASH_BASE, v); return; }
+#ifdef CO_DEBUG
+  { static int n; if (n++ < 50) fprintf(stderr, "drop w16 %07X<-%X pc=%07X\n", a, v, s.cpu.pc); }
+#endif
 }
 
 static void bus_wr32(void *u, uint32_t a, uint32_t v)
@@ -551,7 +557,11 @@ static void bus_wr32(void *u, uint32_t a, uint32_t v)
   if (a - FLASH_BASE < FLASH_SIZE) {
     flash_write(a - FLASH_BASE, (uint16_t)v);
     flash_write(a - FLASH_BASE + 2, (uint16_t)(v >> 16));
+    return;
   }
+#ifdef CO_DEBUG
+  { static int n; if (n++ < 50) fprintf(stderr, "drop w32 %07X<-%X pc=%07X\n", a, v, s.cpu.pc); }
+#endif
 }
 
 static void bind_cpu(void)
