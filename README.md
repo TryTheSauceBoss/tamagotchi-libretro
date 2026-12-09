@@ -82,8 +82,8 @@ when RetroArch is closed.
 ## Building
 
 GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
-(see `.github/workflows/build.yml`); download the result from the run's
-Artifacts. Locally: `make` (needs a C compiler and Rust).
+(see `.github/workflows/build.yml`) and publishes them on the
+[Latest build](../../releases/tag/latest) release page. Locally: `make` (needs a C compiler and Rust).
 
 ## Credits and licences
 

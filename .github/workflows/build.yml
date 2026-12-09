@@ -66,3 +66,28 @@ jobs:
           path: |
             tamagotchi_libretro.so
             tamagotchi_libretro.info
+
+  release:
+    name: Publish "latest" release
+    needs: [android, windows, linux]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
+          make_latest: true
+          body: Built automatically from the newest commit on main. Android users want tamagotchi_libretro_android.so.
+          files: |
+            dist/tamagotchi_libretro_android.so
+            dist/tamagotchi_libretro.dll
+            dist/tamagotchi_libretro.so
+            dist/tamagotchi_libretro.info
