@@ -8,7 +8,7 @@ picks the right emulator:
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
-| Tamagotchi iD, iD L, P's (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, flash saves; no sound yet) |
+| Tamagotchi iD, iD L, P's (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, beeps and melodies, flash saves) |
 | Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |

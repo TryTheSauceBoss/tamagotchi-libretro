@@ -1127,6 +1127,12 @@ static void colour_frame(void)
   if (joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) mask |= 4;
   co_set_buttons(mask);
   co_run_budget(CO_FCLK / FPS, 40);
+  {
+    int16_t mono[AUDIO_FRAME];
+    co_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+    for (i = 0; i < AUDIO_FRAME; i++)
+      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  }
   src = co_frame();
   for (i = 0; i < CO_LCD_W * CO_LCD_H; i++)
     g.fb[i] = src[i];

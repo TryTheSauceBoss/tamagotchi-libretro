@@ -56,8 +56,9 @@ typedef struct {
   uint64_t rtc_frac;
   /* flash command state machine */
   uint8_t fl_state, fl_mode;
-  /* sound */
+  /* sound: square wave from timer 0 (timer 1 drives the other piezo pin) */
   uint32_t snd_phase;
+  uint64_t snd_next;
   /* bookkeeping */
   uint64_t now;
 } co_state_t;
@@ -420,6 +421,19 @@ static uint16_t flash_read16(uint32_t off)
 
 static uint8_t dummy[4];
 
+#ifdef CO_DEBUG
+static long watch_a = -2;
+static void watch(uint32_t a, uint32_t v, int sz)
+{
+  if (watch_a == -2) watch_a = getenv("CO_WATCH") ? strtol(getenv("CO_WATCH"), NULL, 16) : -1;
+  if (watch_a >= 0 && (uint32_t)watch_a >= a && (uint32_t)watch_a < a + (uint32_t)sz)
+    fprintf(stderr, "W%d %07X<-%X pc=%07X t=%.3f\n", sz, a, v, s.cpu.pc, (double)s.now / CO_FCLK);
+}
+#define WATCH(a, v, n) watch(a, v, n)
+#else
+#define WATCH(a, v, n) ((void)0)
+#endif
+
 static uint8_t *ram_ptr(uint32_t a)
 {
   if (a < RAM0_SIZE) return s.ram0 + a;
@@ -499,6 +513,7 @@ static void bus_wr8(void *u, uint32_t a, uint8_t v)
   uint8_t *p;
   (void)u;
   a &= 0x0FFFFFFF;
+  WATCH(a, v, 1);
   if ((p = ram_ptr(a))) {
     *p = v;
     return;
@@ -515,6 +530,7 @@ static void bus_wr16(void *u, uint32_t a, uint16_t v)
   uint8_t *p;
   (void)u;
   a &= 0x0FFFFFFE;
+  WATCH(a, v, 2);
   if ((p = ram_ptr(a))) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); return; }
   if (a == LCD_BASE) { lcd_cmd((uint8_t)v); lcd_data((uint8_t)(v >> 8)); return; }
   if (a - IO_BASE < IO_SIZE) { io_write(a - IO_BASE, v, 2); return; }
@@ -526,6 +542,7 @@ static void bus_wr32(void *u, uint32_t a, uint32_t v)
   uint8_t *p;
   (void)u;
   a &= 0x0FFFFFFC;
+  WATCH(a, v, 4);
   if ((p = ram_ptr(a))) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
     return;
@@ -546,6 +563,45 @@ static void bind_cpu(void)
   s.cpu.wr8 = bus_wr8;
   s.cpu.wr16 = bus_wr16;
   s.cpu.wr32 = bus_wr32;
+}
+
+/* ------------------------------------------------------------------------- */
+/* sound                                                                     */
+/* ------------------------------------------------------------------------- */
+
+#define SND_RATE 44100u
+#define SND_BUF 8192u
+static int16_t snd_buf[SND_BUF];
+static unsigned snd_w, snd_r;
+
+/* Timer 0 runs as a PWM: compare B is the period and compare A the duty, so
+ * the piezo sees a square wave of clk / (CRB + 1). A duty past the period
+ * keeps the pin still (a rest). */
+static void snd_sample(void)
+{
+  int16_t v = 0;
+  if (t16_running(0)) {
+    uint32_t crb = ioh(0x782), cra = ioh(0x780);
+    if (crb >= 8 && cra > 0 && cra <= crb) {
+      uint32_t clk = CO_FCLK >> t16_shift(0);
+      uint32_t inc = (uint32_t)(((uint64_t)clk << 32) / ((uint64_t)(crb + 1) * SND_RATE));
+      uint32_t duty = (uint32_t)(((uint64_t)cra << 32) / (crb + 1));
+      s.snd_phase += inc;
+      v = s.snd_phase < duty ? 0x1800 : -0x1800;
+    }
+  }
+  if (((snd_w + 1) & (SND_BUF - 1)) != snd_r) {
+    snd_buf[snd_w] = v;
+    snd_w = (snd_w + 1) & (SND_BUF - 1);
+  }
+}
+
+static void snd_advance(void)
+{
+  while (s.now >= s.snd_next) {
+    snd_sample();
+    s.snd_next += CO_FCLK / SND_RATE;
+  }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -639,6 +695,7 @@ void co_reset(void)
   s.lc_xe = CO_LCD_W - 1;
   s.lc_ye = CO_LCD_H - 1;
   bind_cpu();
+  snd_r = snd_w = 0;
   s33_reset(&s.cpu, boot_ttbr);
 }
 
@@ -694,6 +751,7 @@ void co_run(uint64_t cycles)
     }
     s.now += c;
     t16_advance(c);
+    snd_advance();
     rtc_advance(c);
     irq_check();
     if (s.cpu.halted && !(s.cpu.psr & S33_IE))
@@ -730,8 +788,17 @@ const uint16_t *co_frame(void)
 
 size_t co_audio(int16_t *out, size_t max, unsigned rate)
 {
-  (void)rate;
-  memset(out, 0, max * sizeof(*out));
+  size_t n = 0;
+  (void)rate; /* produced at SND_RATE, which the core also uses */
+  while (n < max && snd_r != snd_w) {
+    out[n++] = snd_buf[snd_r];
+    snd_r = (snd_r + 1) & (SND_BUF - 1);
+  }
+  while (n < max)
+    out[n++] = 0;
+  /* drop any backlog so audio doesn't lag behind the picture */
+  if (((snd_w - snd_r) & (SND_BUF - 1)) > max * 2)
+    snd_r = (snd_w - (unsigned)max) & (SND_BUF - 1);
   return max;
 }
 
