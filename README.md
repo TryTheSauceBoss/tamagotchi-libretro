@@ -8,11 +8,13 @@ picks the right emulator:
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
+| Tamagotchi iD, iD L, P's (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, flash saves; no sound yet) |
 | Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
-Not supported yet: iD/iDL, P's, 4U, m!x, Meets/On, Smart (colour models), and
+Not supported yet: 4U (boots to its logo, then waits for hardware the core
+doesn't model yet), m!x, Meets/On, Smart, and
 Connection versions other than V3 have not been tested (other 512 KB
 Connection dumps with the same chip may work). The core tells you if it can't
 run a ROM.
@@ -33,6 +35,7 @@ RetroArch/
     ├── <rom name>.tama                     (classic models)
     ├── <rom name>.tgo                      (Tama-Go, includes its EEPROM)
     ├── <rom name>.cnv                      (Connection, includes its EEPROM)
+    ├── <rom name>.colsav                   (iD / iD L / P's: the flash sectors the game rewrote)
     └── <rom name>.pdzsav                   (Paradise / My Lab)
 
 ROMs/Tamagotchi/                            (anywhere you like)
@@ -42,6 +45,8 @@ ROMs/Tamagotchi/                            (anywhere you like)
 ├── tamamot.bin
 ├── tamago.bin
 ├── Tamagotchi_v3_us_eu.bin
+├── fw_tg14_en_v53_2012_04_30_iDLE.bin
+├── Tamagotchi_P_ENG_Patch.bin
 ├── tamapix.zip                             (MAME-style zip works as is)
 ├── Tamagotchi_Paradise_Water.bin
 ├── Tamagotchi_Paradise_Water.bin.key       (optional, see below)
@@ -101,7 +106,10 @@ GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
 - Capybara, Copyright (C) 2026 infinition, GPLv3 (`third_party/capybara`, unmodified)
 - 6502 CPU, Tama-Go and Connection hardware models (`src/m6502.c`,
   `src/tamago.c`, `src/conn.c`): written for this core, GPLv3. The Connection
-  model was worked out by tracing its firmware. The 6502 passes Klaus Dormann's functional test. The
+  model was worked out by tracing its firmware.
+- Epson S1C33 CPU and iD/P's board model (`src/s1c33.c`, `src/colour.c`):
+  written for this core from Epson's public core manuals and by tracing the
+  firmware, GPLv3. The 6502 passes Klaus Dormann's functional test. The
   Tama-Go register behaviour follows Sprite_tm's TamaEmu research; none of
   TamaEmu's code is used.
 - This core: GPLv3. No ROMs, keys or Bandai assets are included.
