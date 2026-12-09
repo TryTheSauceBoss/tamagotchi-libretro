@@ -1,0 +1,31 @@
+/* Tamagotchi Connection (V3-era, 6502 SoC with zero-page I/O) backend.
+ * Written for this core (GPLv3). */
+#ifndef TAMA_CONN_H
+#define TAMA_CONN_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define CN_LCD_W 32
+#define CN_LCD_H 32
+#define CN_FCPU 4000000u
+
+/* 1 if this looks like a Connection ROM (512 KB, vectors at 0x7FFA). */
+int cn_probe(const uint8_t *rom, size_t len);
+int cn_init(const uint8_t *rom, size_t len);
+void cn_deinit(void);
+void cn_reset(void);
+/* Buttons: bit 0 A (left), 1 B (middle), 2 C (right). */
+void cn_set_buttons(unsigned mask);
+/* Runs `cycles` CPU cycles (CN_FCPU per second). */
+void cn_run(uint64_t cycles);
+/* Like cn_run but stops after about `max_ms` of host time; returns cycles done. */
+uint64_t cn_run_budget(uint64_t cycles, unsigned max_ms);
+/* 1 = dark pixel. */
+void cn_lcd(uint8_t pix[CN_LCD_H][CN_LCD_W]);
+/* Current buzzer tone; returns 0 when silent. */
+int cn_tone(double *hz);
+size_t cn_state_size(void);
+void cn_state_save(uint8_t *out);
+int cn_state_load(const uint8_t *in, size_t len);
+
+#endif
