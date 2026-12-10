@@ -1271,7 +1271,7 @@ void retro_get_system_info(struct retro_system_info *info)
   memset(info, 0, sizeof(*info));
   info->library_name = CORE_NAME;
   info->library_version = CORE_VERSION;
-  info->valid_extensions = "bin|b|rom|u5";
+  info->valid_extensions = "bin|b|rom|u5|u4";
   info->need_fullpath = false;
   info->block_extract = false;
 }

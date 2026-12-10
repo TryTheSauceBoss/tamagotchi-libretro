@@ -29,14 +29,19 @@
 #define FLASH_SIZE 0x800000u
 #define RAM0_SIZE 0x20000u
 #define RAM1_BASE 0x80000u
-#define RAM1_SIZE 0x20000u
+#define RAM1_SIZE 0x80000u /* 0x80000-0xFFFFF: iD RAM, m!x IVRAM/DSTRAM */
 #define IO_BASE 0x300000u
-#define IO_SIZE 0x2000u
+#define IO_SIZE 0x3000u
 #define LCD_BASE 0x600000u
-#define SAVE_AREA 0x20000u /* low flash kept in save states */
+/* flash kept in save states: where each model keeps its save data */
+#define SAVE_BASE (l27 ? 0x5E0000u : 0u)
+#define SAVE_AREA (l27 ? 0x220000u : 0x20000u)
 
-#define SECTOR_OF(a) ((a) < 0x10000u ? ((a) & ~0x1FFFu) : ((a) & ~0xFFFFu))
-#define SECTOR_LEN(a) ((a) < 0x10000u ? 0x2000u : 0x10000u)
+/* 8 KB boot sectors: at the bottom on the iD's flash, at the top on the m!x's
+ * MX29LV640ET; 64 KB sectors elsewhere */
+#define SMALL_SECT(a) (l27 ? (a) >= 0x7F0000u : (a) < 0x10000u)
+#define SECTOR_OF(a) (SMALL_SECT(a) ? ((a) & ~0x1FFFu) : ((a) & ~0xFFFFu))
+#define SECTOR_LEN(a) (SMALL_SECT(a) ? 0x2000u : 0x10000u)
 
 typedef struct {
   uint32_t magic;
@@ -45,6 +50,9 @@ typedef struct {
   uint8_t ram1[RAM1_SIZE];
   uint8_t io[IO_SIZE];
   uint8_t keys;
+  /* m!x (S1C33L27) timer, ADC and RTC bookkeeping */
+  uint64_t l27_frac_[10], l27_adc_due_, l27_rtc_acc_;
+  uint8_t l27_pend; /* m!x port/key interrupts 16-19 waiting */
   /* timers */
   uint64_t t16_frac[6];
   /* LCD controller */
@@ -71,6 +79,7 @@ static uint8_t *flash;   /* live flash (firmware + saves) */
 static uint8_t *orig;    /* the dump as loaded */
 static uint8_t *dirty;   /* per 8 KB block: rewritten since load */
 static uint32_t FLASH_BASE = 0x2000000u, boot_ttbr = 0x2400000u;
+static int l27; /* m!x: S1C33L27 peripherals instead of the iD's */
 
 /* ------------------------------------------------------------------------- */
 /* interrupt controller                                                      */
@@ -102,10 +111,12 @@ static void irq_raise(unsigned reg, unsigned bit)
   s.io[0x280 + reg] |= (uint8_t)(1u << bit);
 }
 
+static void l27_irq_check(void);
 static void irq_check(void)
 {
   int best = -1;
   unsigned bl = 0, i;
+  if (l27) { l27_irq_check(); return; }
   /* the RTC interrupt is a level from the RTC's own flag register */
   if (s.io[0x190C] & 1) s.io[0x287] |= 1;
   else s.io[0x287] &= (uint8_t)~1u;
@@ -193,6 +204,172 @@ static void t16_advance(uint64_t cyc)
       }
     }
   }
+}
+
+/* ------------------------------------------------------------------------- */
+/* m!x (S1C33L27): T8F 8-bit timers, T16A6 timers and the ITC, whose         */
+/* interrupt flags and enables live in each peripheral                        */
+/* ------------------------------------------------------------------------- */
+
+#define T8F(n) (0x1100u + 0x10u * (n))
+#define T16A(n) (0x1160u + 0x10u * (n))
+
+#define l27_frac s.l27_frac_
+#define l27_adc_due s.l27_adc_due_
+#define l27_rtc_acc s.l27_rtc_acc_
+
+/* RTC periodic interrupt: RTC_INTMODE RTCT[2:0] (bits 4-2) */
+static uint64_t l27_rtc_period(void)
+{
+  static const uint32_t div[8] = { 64, 1, 0, 0, 512, 256, 128, 1 };
+  unsigned t = (s.io[0xA01] >> 2) & 7;
+  if (t == 2) return (uint64_t)CO_FCLK * 60;
+  if (t == 3) return (uint64_t)CO_FCLK * 3600;
+  return CO_FCLK / div[t];
+}
+
+static int t8f_running(unsigned n) { return (s.io[T8F(n) + 6] & 1) && (s.io[0xE01] & 1); }
+static unsigned t8f_shift(unsigned n) { unsigned d = s.io[T8F(n)] & 15; return d > 14 ? 14 : d; }
+
+static int t16a_running(unsigned n) { return (s.io[T16A(n)] & 1) && (s.io[0xE00] & 1); }
+static unsigned t16a_shift(unsigned n) { unsigned d = s.io[T16A(n) + 1] & 15; return d > 14 ? 14 : d; }
+
+static uint64_t l27_next(void)
+{
+  uint64_t n = ~0ull, t;
+  unsigned i;
+  if (l27_adc_due) n = l27_adc_due > s.now ? l27_adc_due - s.now : 1;
+  if ((s.io[0xA01] & 1) && !(s.io[0xA02] & 2)) {
+    t = l27_rtc_period();
+    t = l27_rtc_acc < t ? t - l27_rtc_acc : 1;
+    if (t < n) n = t;
+  }
+  for (i = 0; i < 6; i++) {
+    unsigned b = T8F(i), sh;
+    if (!t8f_running(i)) continue;
+    sh = t8f_shift(i);
+    t = ((uint64_t)s.io[b + 4] + 1) << sh;
+    t -= l27_frac[i] & (((uint64_t)1 << sh) - 1);
+    if (t < n) n = t;
+  }
+  for (i = 0; i < 4; i++) {
+    unsigned b = T16A(i), sh;
+    uint32_t tc, ca, cb, d;
+    if (!t16a_running(i)) continue;
+    sh = t16a_shift(i);
+    tc = ioh(b + 2); ca = ioh(b + 6); cb = ioh(b + 8);
+    d = cb > tc ? cb - tc : 1;
+    if (ca > tc && ca - tc < d) d = ca - tc;
+    t = ((uint64_t)d << sh) - (l27_frac[6 + i] & (((uint64_t)1 << sh) - 1));
+    if (t < n) n = t;
+  }
+  return n;
+}
+
+static void l27_advance(uint64_t cyc)
+{
+  unsigned i;
+  if (!(s.io[0xA02] & 2)) {
+    uint64_t per = l27_rtc_period();
+    l27_rtc_acc += cyc;
+    if (l27_rtc_acc >= per) {
+      l27_rtc_acc %= per;
+      s.io[0xA00] |= 1;
+    }
+  }
+  if (l27_adc_due && s.now >= l27_adc_due) {
+    uint16_t r = 0x3A0; /* battery reads healthy */
+    l27_adc_due = 0;
+    if (s.io[0x1302] & 0x80) r <<= 6;
+    set_ioh(0x1300, r);
+    s.io[0x1304] &= (uint8_t)~2u;
+    s.io[0x1305] = (uint8_t)((s.io[0x1305] & ~4u) | 1u);
+  }
+  for (i = 0; i < 6; i++) {
+    unsigned b = T8F(i), sh;
+    uint64_t ticks;
+    if (!t8f_running(i)) continue;
+    sh = t8f_shift(i);
+    l27_frac[i] += cyc;
+    ticks = l27_frac[i] >> sh;
+    l27_frac[i] &= ((uint64_t)1 << sh) - 1;
+    while (ticks) {
+      uint32_t tc = s.io[b + 4];
+      if (ticks <= tc) { s.io[b + 4] = (uint8_t)(tc - ticks); break; }
+      ticks -= tc + 1;
+      s.io[b + 4] = s.io[b + 2]; /* underflow: reload */
+      s.io[b + 8] |= 1;
+      if (s.io[b + 6] & 0x10) { s.io[b + 6] &= (uint8_t)~1u; break; } /* one-shot */
+    }
+  }
+  for (i = 0; i < 4; i++) {
+    unsigned b = T16A(i), sh;
+    uint64_t ticks;
+    if (!t16a_running(i)) continue;
+    sh = t16a_shift(i);
+    l27_frac[6 + i] += cyc;
+    ticks = l27_frac[6 + i] >> sh;
+    l27_frac[6 + i] &= ((uint64_t)1 << sh) - 1;
+    while (ticks) {
+      uint32_t tc = ioh(b + 2), ca = ioh(b + 6), cb = ioh(b + 8);
+      uint32_t step = cb > tc ? cb - tc : 1;
+      if (ca > tc && ca - tc < step) step = ca - tc;
+      if (step > ticks) { set_ioh(b + 2, (uint16_t)(tc + ticks)); break; }
+      ticks -= step;
+      tc += step;
+      set_ioh(b + 2, (uint16_t)tc);
+      if (tc == ca) s.io[b + 0xC] |= 1;
+      if (tc >= cb) {
+        set_ioh(b + 2, 0);
+        s.io[b + 0xC] |= 2;
+        if (s.io[b] & 4) { s.io[b] &= (uint8_t)~1u; break; }
+      }
+    }
+  }
+}
+
+/* interrupt requests by vector number (flag & enable in the peripheral) */
+static int l27_req(unsigned v)
+{
+  unsigned i;
+  switch (v) {
+  case 26: case 27: case 28: case 29:
+    i = T16A(v - 26);
+    return (s.io[i + 0xC] & s.io[i + 0xA] & 0x3F) != 0;
+  case 30: case 31:
+    for (i = v - 30; i < 6; i += 2)
+      if ((s.io[T8F(i) + 8] & 1) && (s.io[T8F(i) + 9] & 1)) return 1;
+    return 0;
+  case 24: case 25:
+    i = 0x1200 + 0x10 * (v - 24);
+    return ((s.io[i + 0xF] & 7) & (s.io[i + 0xE] & 7)) != 0;
+  case 33:
+    return (s.io[0xA00] & s.io[0xA01] & 1) != 0;
+  case 32:
+    return ((s.io[0x1305] & 1) && (s.io[0x1304] & 0x10)) || ((s.io[0x1305] & 2) && (s.io[0x1304] & 0x20));
+  case 38:
+    return (s.io[0x2000] & 1) && (s.io[0x2001] & 1);
+  case 16: case 17:
+    return (s.io[0x34A + (v - 16)] & s.io[0x348 + (v - 16)] & 0xF) != 0;
+  case 18: case 19:
+    return (s.io[0x373] & s.io[0x372] >> (v - 18) & 1) != 0;
+  }
+  return 0;
+}
+
+static void l27_irq_check(void)
+{
+  unsigned v, best = 0, bl = 0;
+  for (v = 16; v <= 44; v++) {
+    unsigned l;
+    if (!l27_req(v)) continue;
+    l = s.io[0x210 + (v - 16)] & 7;
+    if (l > bl) { bl = l; best = v; }
+  }
+  if (!bl) return;
+  if (s.cpu.halted) s.cpu.halted = 0;
+  if (!(s.cpu.psr & S33_IE)) return;
+  if (s33_interrupt(&s.cpu, best, bl) && getenv("CO_IRQLOG")) fprintf(stderr, "irq %u lv %u t=%.3f\n", best, bl, (double)s.now / CO_FCLK);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -383,6 +560,9 @@ static void flash_write(uint32_t off, uint16_t v)
     return;
   case 3: /* program: bits can only go from 1 to 0 */
     s.fl_state = 0;
+#ifdef CO_DEBUG
+    if (getenv("CO_FLLOG")) fprintf(stderr, "flash prog %06X t=%.2f\n", off, (double)s.now / CO_FCLK);
+#endif
     flash[off] &= (uint8_t)v;
     flash[off + 1] &= (uint8_t)(v >> 8);
     mark_dirty(off, 2);
@@ -395,6 +575,9 @@ static void flash_write(uint32_t off, uint16_t v)
     return;
   case 6:
     s.fl_state = 0;
+#ifdef CO_DEBUG
+    if (getenv("CO_FLLOG")) fprintf(stderr, "flash erase %06X t=%.2f\n", off, (double)s.now / CO_FCLK);
+#endif
     if ((v & 0xFF) == 0x30) {
       uint32_t sec = SECTOR_OF(off), len = SECTOR_LEN(off);
       memset(flash + sec, 0xFF, len);
@@ -445,23 +628,104 @@ static uint8_t *ram_ptr(uint32_t a)
 static uint32_t io_read(uint32_t o, int size)
 {
   uint32_t v;
+#ifdef CO_DEBUG
+  if (getenv("CO_IOLOG")) fprintf(stderr, "ior%d %04X pc=%07X t=%.3f\n", size, o, s.cpu.pc, (double)s.now / CO_FCLK);
+#endif
   if (o >= 0x1900 && o < 0x1930) {
 #ifdef CO_DEBUG
     if (getenv("CO_RTCLOG")) fprintf(stderr, "rtc r%d %04X = %X pc=%07X\n", size, o, rtc_read(o & ~3u) >> (8 * (o & 3)), s.cpu.pc);
 #endif
     return rtc_read(o & ~3u) >> (8 * (o & 3));
   }
+  if (l27 && o >= 0xA04 && o <= 0xA0A) {
+    unsigned y, mo, d, h, mi, se, wd;
+    civil(game_time(), &y, &mo, &d, &h, &mi, &se, &wd);
+    switch (o) {
+    case 0xA04: return bcd(se);
+    case 0xA05: return bcd(mi);
+    case 0xA06: return bcd(h);
+    case 0xA07: return bcd(d);
+    case 0xA08: return bcd(mo);
+    case 0xA09: return bcd(y % 100);
+    default: return wd;
+    }
+  }
+  if (l27 && o == 0xA03) return s.io[o] & ~0x2u; /* RTC never busy */
+  if (l27 && (o == 0x1300 || o == 0x1301)) s.io[0x1305] &= (uint8_t)~1u; /* reading the result clears ADCF */
   v = s.io[o];
   if (size >= 2) v |= (uint32_t)s.io[o + 1] << 8;
   if (size == 4) v |= (uint32_t)s.io[o + 2] << 16 | (uint32_t)s.io[o + 3] << 24;
-  if (o == 0x380)
+  if (l27 && o == 0x302) /* m!x buttons on P12-P14, active low */
+    v = (v & ~0x1Cu) | ((~s.keys & 7u) << 2);
+  if (!l27 && o == 0x380)
     v = (v & ~0x47u) | 0x80u | (~s.keys & 7u); /* bit 6 low: powered, bit 7 high */
   return v;
+}
+
+static void l27_io_write(uint32_t o, uint32_t v, int size)
+{
+  int i;
+  for (i = 0; i < size; i++) {
+    unsigned a = o + (unsigned)i;
+    uint8_t b = (uint8_t)(v >> (8 * i));
+    if (a >= 0x1100 && a < 0x1160) {
+      unsigned r = (a - 0x1100) & 15, n = (a - 0x1100) >> 4;
+      if (r == 8) { s.io[a] &= (uint8_t)~(b & 1); continue; }          /* T8FIF: write 1 to clear */
+      if (r == 4 || r == 5) continue;                                     /* TC is read-only */
+      if (r == 6 && (b & 2)) { s.io[T8F(n) + 4] = s.io[T8F(n) + 2]; l27_frac[n] = 0; b &= (uint8_t)~2u; }
+    }
+    if (a >= 0x1160 && a < 0x11A0) {
+      unsigned r = (a - 0x1160) & 15, n = (a - 0x1160) >> 4;
+      if (r == 0xC) { s.io[a] &= (uint8_t)~b; continue; }
+      if (r == 0 && (b & 2)) { set_ioh(T16A(n) + 2, 0); l27_frac[6 + n] = 0; b &= (uint8_t)~2u; }
+      if (r == 0) b &= (uint8_t)~0x80u;
+    }
+    if (a == 0x34A || a == 0x34B || a == 0x373) { s.io[a] &= (uint8_t)~b; continue; } /* port interrupt flags */
+    if (a == 0x1305) { s.io[a] &= (uint8_t)~(b & 2); continue; }            /* ADOWE: write 1 to clear */
+    if (a == 0x1304) {
+      s.io[a] = (uint8_t)(b & ~2u);
+      if ((b & 3) == 3) { /* software-triggered conversion: done a little later */
+        s.io[a] |= 2;
+        s.io[0x1305] |= 4; /* ADIBS */
+        l27_adc_due = s.now + 2048;
+      }
+      continue;
+    }
+    if ((a == 0x120F || a == 0x121F)) { s.io[a] &= (uint8_t)~b; continue; } /* T16P flags */
+    if (a == 0xA00) { s.io[a] &= (uint8_t)~b; continue; }                   /* RTC_INTSTAT (guess: W1C) */
+    if (a == 0xA02 && (b & 1)) { s.io[0xA00] = 0; s.io[0xA01] &= (uint8_t)~1u; l27_rtc_acc = 0; } /* RTCRST */
+    if (a >= 0xA04 && a <= 0xA0A) {
+      unsigned y, mo, d, h, mi, se, wd;
+      civil(game_time(), &y, &mo, &d, &h, &mi, &se, &wd);
+      switch (a) {
+      case 0xA04: se = unbcd(b) % 60; break;
+      case 0xA05: mi = unbcd(b) % 60; break;
+      case 0xA06: h = unbcd(b & 0x3F) % 24; break;
+      case 0xA07: d = unbcd(b); if (!d) d = 1; break;
+      case 0xA08: mo = unbcd(b); if (!mo || mo > 12) mo = 1; break;
+      case 0xA09: y = 2000 + unbcd(b); break;
+      default: break;
+      }
+      s.rtc_offset = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - s.wall;
+      continue;
+    }
+    s.io[a] = b;
+  }
 }
 
 static void io_write(uint32_t o, uint32_t v, int size)
 {
   int i;
+  if (l27) {
+#ifdef CO_DEBUG
+    if (getenv("CO_IOLOG")) fprintf(stderr, "iow%d %04X<-%X pc=%07X t=%.3f\n", size, o, v, s.cpu.pc, (double)s.now / CO_FCLK);
+#endif
+    l27_io_write(o, v, size);
+    return;
+  }
+#ifdef CO_DEBUG
+  if (getenv("CO_IOLOG")) fprintf(stderr, "iow%d %04X<-%X pc=%07X t=%.3f\n", size, o, v, s.cpu.pc, (double)s.now / CO_FCLK);
+#endif
   if (o >= 0x280 && o < 0x290) {
     for (i = 0; i < size; i++)
       s.io[o + i] &= (uint8_t)~(v >> (8 * i));
@@ -491,6 +755,9 @@ static uint8_t bus_rd8(void *u, uint32_t a)
   if ((p = ram_ptr(a))) return *p;
   if (a - FLASH_BASE < FLASH_SIZE) return (uint8_t)(flash_read16((a - FLASH_BASE) & ~1u) >> (8 * (a & 1)));
   if (a - IO_BASE < IO_SIZE) return (uint8_t)io_read(a - IO_BASE, 1);
+#ifdef CO_DEBUG
+  if (getenv("CO_IOLOG")) fprintf(stderr, "unmapped r8 %07X pc=%07X\n", a, s.cpu.pc);
+#endif
   return 0;
 }
 
@@ -502,6 +769,9 @@ static uint16_t bus_rd16(void *u, uint32_t a)
   if ((p = ram_ptr(a))) return (uint16_t)(p[0] | p[1] << 8);
   if (a - FLASH_BASE < FLASH_SIZE) return flash_read16(a - FLASH_BASE);
   if (a - IO_BASE < IO_SIZE) return (uint16_t)io_read(a - IO_BASE, 2);
+#ifdef CO_DEBUG
+  if (getenv("CO_IOLOG")) fprintf(stderr, "unmapped r16 %07X pc=%07X\n", a, s.cpu.pc);
+#endif
   return 0;
 }
 
@@ -516,6 +786,9 @@ static uint32_t bus_rd32(void *u, uint32_t a)
     return flash_read16(o) | (uint32_t)flash_read16(o + 2) << 16;
   }
   if (a - IO_BASE < IO_SIZE) return io_read(a - IO_BASE, 4);
+#ifdef CO_DEBUG
+  if (getenv("CO_IOLOG")) fprintf(stderr, "unmapped r32 %07X pc=%07X\n", a, s.cpu.pc);
+#endif
   return 0;
 }
 
@@ -598,10 +871,24 @@ static unsigned snd_w, snd_r;
 /* Timer 0 runs as a PWM: compare B is the period and compare A the duty, so
  * the piezo sees a square wave of clk / (CRB + 1). A duty past the period
  * keeps the pin still (a rest). */
+static int t16a_running(unsigned n);
+static unsigned t16a_shift(unsigned n);
 static void snd_sample(void)
 {
   int16_t v = 0;
-  if (t16_running(0)) {
+  if (l27) {
+    /* m!x: the piezo hangs off T16A6 Ch.2 (compare B = period, A = duty) */
+    if (t16a_running(2)) {
+      uint32_t ccb = ioh(0x1188), cca = ioh(0x1186);
+      if (ccb >= 8 && cca > 0 && cca <= ccb) {
+        uint32_t clk = CO_FCLK >> t16a_shift(2);
+        uint32_t inc = (uint32_t)(((uint64_t)clk << 32) / ((uint64_t)(ccb + 1) * SND_RATE));
+        uint32_t duty = (uint32_t)(((uint64_t)cca << 32) / (ccb + 1));
+        s.snd_phase += inc;
+        v = s.snd_phase < duty ? 0x1800 : -0x1800;
+      }
+    }
+  } else if (t16_running(0)) {
     uint32_t crb = ioh(0x782), cra = ioh(0x780);
     if (crb >= 8 && cra > 0 && cra <= crb) {
       uint32_t clk = CO_FCLK >> t16_shift(0);
@@ -652,6 +939,14 @@ static int layout_of(const uint8_t *rom, size_t len)
     dflt = le32(rom + 4);
     if (rst >= 0xC00000u && rst < 0xC00000u + len && !(rst & 1) && dflt >= 0xC00000u && dflt < 0xC00000u + len)
       return 2;
+    if (rst >= 0x2000000u && rst < 0x2000000u + len && !(rst & 1) && dflt >= 0x2000000u && dflt < 0x2000000u + len)
+      return 3; /* m!x: vectors at the start of the flash at 0x2000000 */
+  }
+  if (len > 0x400000 && len <= FLASH_SIZE) {
+    rst = le32(rom);
+    dflt = le32(rom + 4);
+    if (rst >= 0x2000000u && rst < 0x2000000u + len && !(rst & 1) && dflt >= 0x2000000u && dflt < 0x2000000u + len)
+      return 3;
   }
   return 0;
 }
@@ -667,8 +962,8 @@ const char *co_model_name(const uint8_t *rom, size_t len)
     { "4U", "Tamagotchi 4U" },
   };
   (void)k;
-  (void)rom;
-  (void)len;
+  if (layout_of(rom, len) == 3)
+    return "Tamagotchi m!x";
   return "Colour Tamagotchi (iD / iD L / P's / 4U)";
 }
 
@@ -685,12 +980,14 @@ int co_init(const uint8_t *rom, size_t len)
   memset(flash, 0xFF, FLASH_SIZE);
   memcpy(flash, rom, len);
   memcpy(orig, flash, FLASH_SIZE);
+  l27 = 0;
   if (layout_of(rom, len) == 2) {
     FLASH_BASE = 0xC00000u;
     boot_ttbr = 0xC00000u;
   } else {
     FLASH_BASE = 0x2000000u;
-    boot_ttbr = 0x2400000u;
+    boot_ttbr = layout_of(rom, len) == 3 ? 0x2000000u : 0x2400000u;
+    l27 = layout_of(rom, len) == 3;
   }
   s.magic = 0;
   co_reset();
@@ -723,6 +1020,17 @@ void co_reset(void)
 void co_set_buttons(unsigned mask)
 {
   unsigned b, pressed = mask & 7u & ~s.keys;
+  if (l27) {
+    /* m!x: buttons on FPT0-2 (port P1 bits 2-4, active low) */
+    unsigned released = s.keys & 7u & ~mask;
+    for (b = 0; b < 3; b++) {
+      unsigned bit = 1u << b, pol = s.io[0x344] & bit, edge = s.io[0x346] & bit;
+      if (edge && (((pressed & bit) && !pol) || ((released & bit) && pol)))
+        s.io[0x34A] |= (uint8_t)bit;
+    }
+    s.keys = (uint8_t)(mask & 7u);
+    return;
+  }
   for (b = 0; b < 3; b++)
     if (pressed >> b & 1)
       irq_raise(0, b);
@@ -740,6 +1048,7 @@ static uint64_t next_event(void)
 {
   uint64_t n = CO_FCLK - s.rtc_frac, t;
   unsigned i;
+  if (l27 && (t = l27_next()) < n) n = t;
   for (i = 0; i < 6; i++) {
     t = t16_next(i);
     if (t && t < n) n = t;
@@ -771,7 +1080,7 @@ void co_run(uint64_t cycles)
       c = (uint64_t)s33_step(&s.cpu);
     }
     s.now += c;
-    t16_advance(c);
+    if (l27) l27_advance(c); else t16_advance(c);
     snd_advance();
     rtc_advance(c);
     irq_check();
@@ -874,7 +1183,7 @@ size_t co_state_size(void)
 void co_state_save(uint8_t *out)
 {
   memcpy(out, &s, sizeof(s));
-  memcpy(out + sizeof(s), flash, SAVE_AREA);
+  memcpy(out + sizeof(s), flash + SAVE_BASE, SAVE_AREA);
 }
 
 int co_state_load(const uint8_t *in, size_t len)
@@ -887,7 +1196,7 @@ int co_state_load(const uint8_t *in, size_t len)
     return 0;
   s = tmp;
   bind_cpu();
-  memcpy(flash, in + sizeof(s), SAVE_AREA);
-  mark_dirty(0, SAVE_AREA);
+  memcpy(flash + SAVE_BASE, in + sizeof(s), SAVE_AREA);
+  mark_dirty(SAVE_BASE, SAVE_AREA);
   return 1;
 }

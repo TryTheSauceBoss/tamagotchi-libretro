@@ -1,7 +1,7 @@
 # Software Information
 display_name = "Bandai - Tamagotchi (TamaLIB + Capybara)"
 authors = "Jean-Christophe Rona (TamaLIB)|infinition (Capybara)"
-supported_extensions = "bin|b|rom|u5"
+supported_extensions = "bin|b|rom|u5|u4"
 corename = "Tamagotchi"
 categories = "Emulator"
 license = "GPLv3"
