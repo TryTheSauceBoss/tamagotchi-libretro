@@ -37,7 +37,7 @@ endif
 
 CFLAGS += -O2 -fPIC -std=c99 -Wall -Wno-unused-function -D_POSIX_C_SOURCE=200809L \
           -Iinclude -Isrc -Ideps/tamalib
-SOURCES := src/core.c src/m6502.c src/tamago.c src/conn.c deps/tamalib/cpu.c deps/tamalib/hw.c deps/tamalib/tamalib.c
+SOURCES := src/core.c src/m6502.c src/tamago.c src/conn.c src/s1c33.c src/colour.c src/arm9.c src/meets.c deps/tamalib/cpu.c deps/tamalib/hw.c deps/tamalib/tamalib.c
 OBJECTS := $(SOURCES:.c=.o)
 
 all: $(TARGET)
