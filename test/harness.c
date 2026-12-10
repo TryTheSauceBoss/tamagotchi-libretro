@@ -36,7 +36,8 @@ static bool env(unsigned cmd, void *data)
 }
 static void video(const void *d, unsigned w, unsigned h, size_t p) { if (d) { FB = d; W = w; H = h; PITCH = p; } }
 static long nz;
-static size_t audio(const int16_t *d, size_t n) { size_t i; for (i = 0; i < 2*n; i++) if (d[i]) nz++; return n; }
+static FILE *wav;
+static size_t audio(const int16_t *d, size_t n) { size_t i; for (i = 0; i < 2*n; i++) if (d[i]) nz++; if (wav) fwrite(d, 4, n, wav); return n; }
 static void poll(void) {}
 static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id) { (void)port; (void)dev; (void)idx; return id < 16 ? pressed[id] : 0; }
 
@@ -91,6 +92,7 @@ int main(int argc, char **argv)
       if (sscanf(tok, "%d:%7s", &ev_sec[nev], b) == 2) ev_btn[nev++] = button_id(b);
     }
   }
+  if (getenv("WAV")) wav = fopen(getenv("WAV"), "wb");
   p_retro_set_environment(env); p_retro_set_video_refresh(video); p_retro_set_audio_sample_batch(audio);
   p_retro_set_input_poll(poll); p_retro_set_input_state(state);
   p_retro_init();

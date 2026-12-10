@@ -80,6 +80,43 @@ typedef struct {
 #define TG_MAGIC 0x54474F31u /* "TGO1" */
 
 static tg_state_t s;
+
+/* Sound: the firmware plays samples by writing signed 8-bit values to the
+ * DAC at 0x3060 (0x3062 is a second one), often many times per hardware
+ * step, so the level is integrated over time at the instant of each write
+ * and averaged into 32 kHz samples, then resampled for the frontend. */
+#define SND_RATE 32000u
+#define SND_BIN (TG_FCPU / SND_RATE) /* 500 ticks */
+#define SND_BUF 8192
+static int16_t snd[SND_BUF];
+static unsigned snd_w, snd_r;
+static uint32_t snd_pos;
+static uint64_t tick_now, snd_t, bin_end; /* absolute system clock ticks */
+static int64_t integ;
+static int dac_level;
+
+static void snd_integrate(uint64_t t)
+{
+  if (t < snd_t) return;
+  while (t >= bin_end) {
+    integ += (int64_t)dac_level * (int64_t)(bin_end - snd_t);
+    if (((snd_w + 1) & (SND_BUF - 1)) != snd_r) {
+      snd[snd_w] = (int16_t)(integ / SND_BIN);
+      snd_w = (snd_w + 1) & (SND_BUF - 1);
+    }
+    integ = 0;
+    snd_t = bin_end;
+    bin_end += SND_BIN;
+  }
+  integ += (int64_t)dac_level * (int64_t)(t - snd_t);
+  snd_t = t;
+}
+
+static void dac_write(void)
+{
+  snd_integrate(tick_now);
+  dac_level = ((int8_t)s.io[0x60] + (int8_t)s.io[0x62]) * 96;
+}
 static uint8_t *rom;
 static unsigned pages;
 
@@ -287,6 +324,8 @@ static void io_write(uint16_t r, uint8_t v)
     break;
   }
   s.io[r] = v;
+  if (r == 0x60 || r == 0x62)
+    dac_write();
   if (r == R_TIMBASE || r == R_TIMCTL || r == R_CLKCTL) {
     recalc_clocks();
     if (!s.cpu_div && (s.io[R_WAKEFL] & s.io[R_WAKEEN])) {
@@ -367,6 +406,8 @@ static void hw_step(uint32_t g)
   uint16_t pending;
   unsigned i;
 
+  uint64_t step_start = tick_now;
+
   s.tbl_ctr += g;
   s.tbh_ctr += g;
   s.c8k_ctr += g;
@@ -413,12 +454,19 @@ static void hw_step(uint32_t g)
     wake(WAKE_KEY);
 
   if (s.cpu_div) {
+    uint64_t used = 0;
     s.cpu_ctr += g;
     s.cpu_budget += (int32_t)(s.cpu_ctr / s.cpu_div);
     s.cpu_ctr %= s.cpu_div;
-    while (s.cpu_budget > 0)
-      s.cpu_budget -= m6502_step(&s.cpu);
+    while (s.cpu_budget > 0) {
+      uint32_t c = m6502_step(&s.cpu);
+      s.cpu_budget -= (int32_t)c;
+      used += (uint64_t)c * s.cpu_div;
+      tick_now = step_start + (used < g ? used : g);
+    }
   }
+  tick_now = step_start + g;
+  snd_integrate(tick_now);
 }
 
 /* While the CPU is stopped, jump straight to the next event that can matter. */
@@ -541,6 +589,27 @@ uint64_t tg_run_budget(uint64_t ticks, unsigned max_ms)
       break;
   }
   return done;
+}
+
+size_t tg_audio(int16_t *out, size_t n, unsigned rate)
+{
+  uint32_t step = (uint32_t)((uint64_t)SND_RATE * 65536 / rate);
+  size_t i;
+  for (i = 0; i < n; i++) {
+    int32_t acc = 0, cnt = 0;
+    snd_pos += step;
+    while (snd_pos >= 65536) {
+      snd_pos -= 65536;
+      if (snd_r != snd_w) {
+        acc += snd[snd_r];
+        snd_r = (snd_r + 1) & (SND_BUF - 1);
+      }
+      cnt++;
+    }
+    out[i] = cnt ? (int16_t)(acc / cnt) : 0;
+  }
+  while (((snd_w - snd_r) & (SND_BUF - 1)) > SND_BUF / 2) snd_r = (snd_r + 1) & (SND_BUF - 1);
+  return n;
 }
 
 void tg_lcd(uint8_t pix[TG_LCD_H][TG_LCD_W], uint8_t icons[TG_ICONS])

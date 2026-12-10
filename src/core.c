@@ -39,6 +39,7 @@
 #include "colour.h"
 #include "meets.h"
 #include "smart.h"
+#include "unzip.h"
 
 #define CORE_NAME    "Tamagotchi"
 #define CORE_VERSION "1.0.0"
@@ -630,7 +631,7 @@ static void pdz_start(uint32_t key, int has_key)
     snprintf(g.model, sizeof(g.model), "My Lab Tamagotchi");
   if (pdz_is_pix(g.pdz)) {
     snprintf(g.model, sizeof(g.model), "Tamagotchi Pix (experimental)");
-    osd("Tamagotchi Pix: experimental, buttons and sound not working yet", 300);
+    osd("Tamagotchi Pix: experimental (no camera or touch yet)", 300);
   }
   fill(0);
 }
@@ -937,6 +938,12 @@ static void tgo_frame(void)
   }
   tg_set_buttons(mask);
   tg_run(TG_FCPU / FPS);
+  {
+    int16_t mono[AUDIO_FRAME];
+    tg_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+    for (i = 0; i < AUDIO_FRAME; i++)
+      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  }
 
   tg_lcd(pix, icons);
   for (i = 0; i < 4; i++)
@@ -1117,6 +1124,8 @@ static int colour_load(const uint8_t *data, size_t len)
     free(buf);
   }
   co_set_wall(local_now());
+  if (g.keep_time && co_saved_wall() && (int64_t)local_now() > co_saved_wall())
+    co_catch_up((int64_t)local_now() - co_saved_wall());
   return 1;
 }
 
@@ -1138,6 +1147,8 @@ static void colour_frame(void)
   src = co_frame();
   for (i = 0; i < CO_LCD_W * CO_LCD_H; i++)
     g.fb[i] = src[i];
+  if (co_catching_up())
+    text_center(2, "CATCHING UP", 0xFFFF, 1);
   if (g.frames - g.last_save_frame >= 60 * FPS) {
     g.last_save_frame = g.frames;
     co_write_save();
@@ -1415,6 +1426,18 @@ bool retro_load_game(const struct retro_game_info *game)
     data = owned;
   if (!data || !len)
     return false;
+  if (unzip_is_zip(data, len)) {
+    /* a ZIP archive with a .bin name: load the ROM inside it */
+    size_t ulen = 0;
+    uint8_t *u = unzip_largest(data, len, 8 * 1024, 32u << 20, &ulen);
+    if (u) {
+      free(owned);
+      owned = u;
+      data = u;
+      len = ulen;
+      logf_(RETRO_LOG_INFO, "unpacked the ROM from a ZIP archive (%u bytes)", (unsigned)len);
+    }
+  }
 
   if (cl_load(data, len) || tgo_load(data, len) || cn_load(data, len) || colour_load(data, len) || meets_load(data, len) || smart_load(data, len) || pdz_load(data, len)) {
     char msg[96];

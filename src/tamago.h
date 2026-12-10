@@ -24,7 +24,8 @@ void tg_lcd(uint8_t pix[TG_LCD_H][TG_LCD_W], uint8_t icons[TG_ICONS]);
 size_t tg_state_size(void);
 void tg_state_save(uint8_t *out);
 int tg_state_load(const uint8_t *in, size_t len);
-/* Square-wave sound is not modelled yet (the chip's SPU); always silent. */
+/* Mono sound produced since the last call, resampled to `rate`. */
+size_t tg_audio(int16_t *out, size_t n, unsigned rate);
 
 #define TG_FCPU 16000000u
 
