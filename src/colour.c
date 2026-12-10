@@ -1,5 +1,5 @@
 /*
- * Colour Tamagotchi backend: Tamagotchi iD, iD L, P's and 4U.
+ * Colour Tamagotchi backend: Tamagotchi iD, iD L, P's and 4U / 4U+.
  *
  * These run on an Epson S1C33 SoC with an 8 MB NOR flash holding all of the
  * firmware. The board model was worked out by tracing the firmware:
@@ -9,7 +9,8 @@
  *   0x0300000  I/O: interrupt controller (0x260 priorities, 0x270 enables,
  *              0x280 flags), port P0 (0x380: buttons on bits 0-2, active
  *              low), 16-bit timers (0x780 + 8n, clock select 0x7E0 + 2n),
- *              RTC (0x1900, BCD), clock unit (0x1B00)
+ *              A/D converter (0x540 data, 0x544 control), RTC (0x1900,
+ *              BCD), clock unit (0x1B00)
  *   0x0600000  LCD controller, command at +0 and data at +1 (MIPI DCS style,
  *              128x128, 18-bit colour sent as three bytes)
  *   0x2000000  NOR flash (the dump); the firmware writes saves to it
@@ -87,7 +88,7 @@ static const src_t SRC[] = {
   { 5, 0, 52, 0x65, 4 }, { 5, 1, 53, 0x65, 4 }, { 5, 2, 54, 0x65, 4 }, { 5, 3, 55, 0x65, 4 },
   { 6, 0, 56, 0x69, 0 }, { 6, 1, 57, 0x69, 0 }, { 6, 2, 58, 0x69, 0 },
   { 6, 3, 60, 0x69, 4 }, { 6, 4, 61, 0x69, 4 }, { 6, 5, 62, 0x69, 4 },
-  { 7, 0, 64, 0x6A, 0 }, { 7, 1, 65, 0x6A, 4 },
+  { 7, 0, 65, 0x6A, 4 }, { 7, 1, 64, 0x6A, 0 }, /* RTC, A/D */
   { 8, 0, 68, 0x6B, 0 }, { 8, 1, 69, 0x6B, 4 }, { 8, 2, 70, 0x6C, 0 }, { 8, 3, 71, 0x6C, 4 },
 };
 
@@ -106,8 +107,8 @@ static void irq_check(void)
   int best = -1;
   unsigned bl = 0, i;
   /* the RTC interrupt is a level from the RTC's own flag register */
-  if (s.io[0x190C] & 1) s.io[0x287] |= 2;
-  else s.io[0x287] &= (uint8_t)~2u;
+  if (s.io[0x190C] & 1) s.io[0x287] |= 1;
+  else s.io[0x287] &= (uint8_t)~1u;
   if (!(s.cpu.psr & S33_IE))
     return;
   for (i = 0; i < sizeof(SRC) / sizeof(SRC[0]); i++) {
@@ -468,6 +469,12 @@ static void io_write(uint32_t o, uint32_t v, int size)
   }
   for (i = 0; i < size; i++)
     s.io[o + i] = (uint8_t)(v >> (8 * i));
+  if (o == 0x544 && (v & 2)) {
+    /* A/D conversion (battery check): a healthy reading, done at once */
+    set_ioh(0x540, 0x3A0);
+    set_ioh(0x548, 0x3A0);
+    irq_raise(7, 1);
+  }
   if (o >= 0x780 && o < 0x7B0 && ((o - 0x780) & 7) == 6 && (v & 2))
     set_ioh(o - 2, 0); /* counter reset */
 }
