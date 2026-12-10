@@ -9,12 +9,13 @@ picks the right emulator:
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
 | Tamagotchi iD, iD L, P's, 4U / 4U+ (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, beeps and melodies, flash saves) |
+| Tamagotchi m!x (experimental) | 8 MB `mx29lv640et.u4` flash dump (MAME's `tamamixm.zip` works as is) | The same S1C33 CPU + a model of the m!x's S1C33L27 chip (its timers, interrupt controller, real-time clock, battery check, buttons, piezo melodies, flash saves) |
 | Tamagotchi Meets / On (experimental) | 8 MB `fw_tg18_*.bin` firmware (all EN and JP versions) | This core's own ARMv5TE CPU + GeneralPlus board model (colour LCD, buttons, real-time clock, sleep/wake, piezo sound, flash saves). Like the real toy, the screen goes dark when it sleeps: press any button to wake it |
 | Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
-Not supported yet: m!x, Smart (a different ARM chip), the 4U's NFC,
+Not supported yet: Smart (a GeneralPlus u'nSP chip, in progress), Uni (encrypted ESP32 firmware), the 4U's NFC,
 and
 Connection versions other than V3 have not been tested (other 512 KB
 Connection dumps with the same chip may work). The core tells you if it can't
@@ -36,7 +37,7 @@ RetroArch/
     ├── <rom name>.tama                     (classic models)
     ├── <rom name>.tgo                      (Tama-Go, includes its EEPROM)
     ├── <rom name>.cnv                      (Connection, includes its EEPROM)
-    ├── <rom name>.colsav                   (iD / iD L / P's / 4U: the flash sectors the game rewrote)
+    ├── <rom name>.colsav                   (iD / iD L / P's / 4U / m!x: the flash sectors the game rewrote)
     ├── <rom name>.mtsav                    (Meets / On: the flash sectors the game rewrote + clock offset)
     └── <rom name>.pdzsav                   (Paradise / My Lab)
 
@@ -48,6 +49,7 @@ ROMs/Tamagotchi/                            (anywhere you like)
 ├── tamago.bin
 ├── Tamagotchi_v3_us_eu.bin
 ├── fw_tg14_en_v53_2012_04_30_iDLE.bin
+├── tamamixm.zip                            (m!x; or the unzipped mx29lv640et.u4)
 ├── Tamagotchi_P_ENG_Patch.bin
 ├── tamapix.zip                             (MAME-style zip works as is)
 ├── Tamagotchi_Paradise_Water.bin
@@ -109,7 +111,7 @@ GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
 - 6502 CPU, Tama-Go and Connection hardware models (`src/m6502.c`,
   `src/tamago.c`, `src/conn.c`): written for this core, GPLv3. The Connection
   model was worked out by tracing its firmware.
-- Epson S1C33 CPU and iD/P's board model (`src/s1c33.c`, `src/colour.c`):
+- Epson S1C33 CPU and iD/P's/m!x board models (`src/s1c33.c`, `src/colour.c`):
   written for this core from Epson's public core manuals and by tracing the
   firmware, GPLv3. The 6502 passes Klaus Dormann's functional test. The
   Tama-Go register behaviour follows Sprite_tm's TamaEmu research; none of
