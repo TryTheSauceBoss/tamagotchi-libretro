@@ -31,6 +31,11 @@ size_t co_audio(int16_t *out, size_t max, unsigned rate);
 size_t co_save_size(void);
 void co_save(uint8_t *out);
 int co_load_save(const uint8_t *in, size_t len);
+/* Clock time stored with the save (0 if it has none). */
+int64_t co_saved_wall(void);
+/* Replays time spent closed (m!x only, the others follow the RTC). */
+void co_catch_up(int64_t seconds);
+int co_catching_up(void);
 /* Full machine state for RetroArch save states. */
 size_t co_state_size(void);
 void co_state_save(uint8_t *out);

@@ -52,7 +52,7 @@ typedef struct {
   uint8_t keys;
   /* m!x (S1C33L27) timer, ADC and RTC bookkeeping */
   uint64_t l27_frac_[10], l27_adc_due_, l27_rtc_acc_;
-  uint8_t l27_pend; /* m!x port/key interrupts 16-19 waiting */
+  uint32_t l27_owed; /* RTC seconds still to replay (time spent closed) */
   /* timers */
   uint64_t t16_frac[6];
   /* LCD controller */
@@ -80,6 +80,7 @@ static uint8_t *orig;    /* the dump as loaded */
 static uint8_t *dirty;   /* per 8 KB block: rewritten since load */
 static uint32_t FLASH_BASE = 0x2000000u, boot_ttbr = 0x2400000u;
 static int l27; /* m!x: S1C33L27 peripherals instead of the iD's */
+static int64_t saved_wall; /* from the save's WALL trailer, 0 if none */
 
 /* ------------------------------------------------------------------------- */
 /* interrupt controller                                                      */
@@ -1086,6 +1087,13 @@ void co_run(uint64_t cycles)
     irq_check();
     if (s.cpu.halted && !(s.cpu.psr & S33_IE))
       s.cpu.halted = 0;
+    if (l27 && s.l27_owed && s.cpu.halted && (s.io[0xA01] & 1) && ((s.io[0xA01] >> 2) & 7) == 1 &&
+        !(s.io[0xA00] & 1)) {
+      /* catching up: the next second arrives as soon as the last one is done */
+      s.io[0xA00] |= 1;
+      s.l27_owed--;
+      irq_check();
+    }
   }
 }
 
@@ -1136,7 +1144,7 @@ size_t co_audio(int16_t *out, size_t max, unsigned rate)
  * block number (4) + 8 KB data. */
 size_t co_save_size(void)
 {
-  size_t n = 16, b;
+  size_t n = 16 + 12, b; /* header, blocks, then a "WALL" trailer */
   for (b = 0; b < (FLASH_SIZE >> 13); b++)
     if (dirty[b]) n += 4 + 0x2000;
   return n;
@@ -1155,6 +1163,9 @@ void co_save(uint8_t *out)
     memcpy(out + 4, flash + (b << 13), 0x2000);
     out += 4 + 0x2000;
   }
+  /* trailer (older versions skip it): the clock time at the save */
+  memcpy(out, "WALL", 4);
+  memcpy(out + 4, &s.wall, 8);
 }
 
 int co_load_save(const uint8_t *in, size_t len)
@@ -1172,7 +1183,29 @@ int co_load_save(const uint8_t *in, size_t len)
     }
     p += 4 + 0x2000;
   }
+  saved_wall = 0;
+  if (p + 12 <= len && !memcmp(in + p, "WALL", 4))
+    memcpy(&saved_wall, in + p + 4, 8);
   return 1;
+}
+
+int64_t co_saved_wall(void)
+{
+  return saved_wall;
+}
+
+void co_catch_up(int64_t seconds)
+{
+  /* Only the m!x needs this: it keeps its own clock by counting RTC
+   * interrupts, so the time away is replayed as extra interrupts. The other
+   * models read the RTC, which follows the wall clock. */
+  if (l27 && seconds > 0)
+    s.l27_owed = (uint32_t)(seconds > 7 * 86400 ? 7 * 86400 : seconds);
+}
+
+int co_catching_up(void)
+{
+  return l27 && s.l27_owed;
 }
 
 size_t co_state_size(void)

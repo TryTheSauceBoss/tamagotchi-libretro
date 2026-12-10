@@ -7,13 +7,13 @@ picks the right emulator:
 |---|---|---|
 | Tamagotchi P1, P2 | 12 KB | [TamaLIB](https://github.com/jcrona/tamalib) (Epson E0C6S46) |
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
-| TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
+| TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (LCD, buttons, clock, sound, EEPROM) |
 | Tamagotchi iD, iD L, P's, 4U / 4U+ (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, beeps and melodies, flash saves) |
 | Tamagotchi m!x (experimental) | 8 MB `mx29lv640et.u4` flash dump (MAME's `tamamixm.zip` works as is) | The same S1C33 CPU + a model of the m!x's S1C33L27 chip (its timers, interrupt controller, real-time clock, battery check, buttons, piezo melodies, flash saves) |
 | Tamagotchi Meets / On (experimental) | 8 MB `fw_tg18_*.bin` firmware (all EN and JP versions) | This core's own ARMv5TE CPU + GeneralPlus board model (colour LCD, buttons, real-time clock, sleep/wake, piezo sound, flash saves). Like the real toy, the screen goes dark when it sleeps: press any button to wake it |
 | Tamagotchi Smart (experimental) | 16 MB SPI flash dump (`GP-SPIF-HEADER` at the start; ENG and JP firmware) | This core's own u'nSP 2.0 CPU (from MAME) + GeneralPlus GPL951 board model (sprite PPU, 4-corner touch screen, home button, real-time clock, sleep/wake, sample sound, flash saves) |
 | Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
-| Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
+| Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (beeps; no camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
 Not supported yet: Uni (its ESP32 firmware is encrypted per device), the Smart's step counter, the 4U's NFC,
@@ -21,6 +21,9 @@ and
 Connection versions other than V3 have not been tested (other 512 KB
 Connection dumps with the same chip may work). The core tells you if it can't
 run a ROM.
+
+A ROM that is really a ZIP archive with a `.bin` name (RetroArch only unpacks
+`.zip` files) is opened too: the core loads the ROM inside it.
 
 ## Folder layout
 
@@ -118,8 +121,10 @@ your user name and, after the egg hatches, the pet's name.
 
 Core option **Keep time running while closed** (on by default): when you come
 back, the time you were away is applied, like a real toy sitting on a shelf
-(capped at 7 days for classic models, the Tama-Go and the Connection; a long absence takes a
-little while to catch up, shown on screen). Turn it off if you want time to stop
+(capped at 7 days for classic models, the Tama-Go, the Connection and the m!x;
+a long absence takes a little while to catch up, shown on screen). The iD,
+P's, 4U, Meets / On, Smart and Paradise read a real-time clock that keeps
+going by itself. Turn it off if you want time to stop
 when RetroArch is closed.
 
 ## Building
