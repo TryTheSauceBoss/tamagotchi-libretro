@@ -37,6 +37,7 @@
 #include "tamago.h"
 #include "conn.h"
 #include "colour.h"
+#include "meets.h"
 
 #define CORE_NAME    "Tamagotchi"
 #define CORE_VERSION "1.0.0"
@@ -61,7 +62,7 @@ static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
-enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE, BE_TAMAGO, BE_CONN, BE_COLOUR };
+enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE, BE_TAMAGO, BE_CONN, BE_COLOUR, BE_MEETS };
 enum pdz_phase { PDZ_KEY_SEARCH, PDZ_RUNNING, PDZ_FAILED };
 
 static struct {
@@ -1142,6 +1143,71 @@ static void colour_frame(void)
   }
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Tamagotchi Meets / On (GeneralPlus ARM)                                   */
+
+static void mt_write_save(void)
+{
+  size_t n = mt_save_size();
+  uint8_t *buf;
+  if (n <= 20)
+    return;
+  buf = (uint8_t *)malloc(n);
+  if (!buf)
+    return;
+  mt_save(buf);
+  write_file(g.save_path, buf, n);
+  free(buf);
+}
+
+static int meets_load(const uint8_t *data, size_t len)
+{
+  uint8_t *buf = NULL;
+  size_t blen = 0;
+  if (!mt_probe(data, len) || !mt_init(data, len))
+    return 0;
+  g.be = BE_MEETS;
+  snprintf(g.model, sizeof(g.model), "%s", mt_model_name(data, len));
+  g.w = MT_LCD_W;
+  g.h = MT_LCD_H;
+  make_save_path("mtsav");
+  if (read_file(g.save_path, &buf, &blen)) {
+    if (mt_load_save(buf, blen)) {
+      mt_reset();
+      logf_(RETRO_LOG_INFO, "restored Meets/On save (%s)", g.save_path);
+    }
+    free(buf);
+  }
+  mt_set_wall((int64_t)local_now());
+  return 1;
+}
+
+static void meets_frame(void)
+{
+  unsigned mask = 0, i;
+  const uint16_t *src;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_Y) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) mask |= 1;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_B) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) mask |= 2;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) mask |= 4;
+  mt_set_buttons(mask);
+  mt_run_frame();
+  {
+    int16_t mono[AUDIO_FRAME];
+    mt_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+    for (i = 0; i < AUDIO_FRAME; i++)
+      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  }
+  src = mt_frame();
+  for (i = 0; i < MT_LCD_W * MT_LCD_H; i++)
+    g.fb[i] = src[i];
+  /* the game rewrites its save sector often; write the file at most every 30 s */
+  if (mt_save_dirty() && g.frames - g.last_save_frame >= 30 * FPS) {
+    g.last_save_frame = g.frames;
+    mt_write_save();
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* models we recognise but cannot run                                        */
 
@@ -1153,7 +1219,7 @@ static const char *unsupported_reason(const uint8_t *data, size_t len)
   if (len == 512 * 1024)
     return "Tamagotchi Connection: this dump is not one the core knows how to start";
   if (len >= 4 * 1024 * 1024)
-    return "This colour Tamagotchi (Meets/On, Smart, m!x?) is not emulated yet";
+    return "This colour Tamagotchi (Smart, m!x?) is not emulated yet";
   (void)data;
   return "Unrecognised Tamagotchi ROM";
 }
@@ -1256,7 +1322,7 @@ bool retro_load_game(const struct retro_game_info *game)
   if (!data || !len)
     return false;
 
-  if (cl_load(data, len) || tgo_load(data, len) || cn_load(data, len) || colour_load(data, len) || pdz_load(data, len)) {
+  if (cl_load(data, len) || tgo_load(data, len) || cn_load(data, len) || colour_load(data, len) || meets_load(data, len) || pdz_load(data, len)) {
     char msg[96];
     snprintf(msg, sizeof(msg), "%s", g.model);
     logf_(RETRO_LOG_INFO, "loaded %s (%u bytes)", g.model, (unsigned)len);
@@ -1292,6 +1358,9 @@ void retro_unload_game(void)
   } else if (g.be == BE_COLOUR) {
     co_write_save();
     co_deinit();
+  } else if (g.be == BE_MEETS) {
+    mt_write_save();
+    mt_deinit();
   } else if (g.be == BE_PARADISE) {
     if (g.search)
       pdz_key_search_free(g.search);
@@ -1323,6 +1392,8 @@ void retro_run(void)
     cn_frame();
   else if (g.be == BE_COLOUR)
     colour_frame();
+  else if (g.be == BE_MEETS)
+    meets_frame();
   else if (g.be == BE_PARADISE)
     pdz_frame_run();
 
@@ -1341,6 +1412,10 @@ void retro_reset(void)
     cn_reset();
   else if (g.be == BE_COLOUR)
     co_reset();
+  else if (g.be == BE_MEETS) {
+    mt_reset();
+    mt_set_wall((int64_t)local_now());
+  }
   else if (g.be == BE_PARADISE && g.pdz)
     pdz_reset(g.pdz);
 }
@@ -1358,11 +1433,18 @@ size_t retro_serialize_size(void)
     return 8 + cn_state_size();
   if (g.be == BE_COLOUR)
     return 8 + co_state_size();
+  if (g.be == BE_MEETS)
+    return 8 + mt_state_size();
   return 0;
 }
 
 bool retro_serialize(void *data, size_t size)
 {
+  if (g.be == BE_MEETS && size >= retro_serialize_size()) {
+    memcpy(data, "TAMAMT01", 8);
+    mt_state_save((uint8_t *)data + 8);
+    return true;
+  }
   if (g.be == BE_COLOUR && size >= retro_serialize_size()) {
     memcpy(data, "TAMACO01", 8);
     co_state_save((uint8_t *)data + 8);
@@ -1387,6 +1469,9 @@ bool retro_serialize(void *data, size_t size)
 
 bool retro_unserialize(const void *data, size_t size)
 {
+  if (g.be == BE_MEETS)
+    return size >= retro_serialize_size() && !memcmp(data, "TAMAMT01", 8)
+        && mt_state_load((const uint8_t *)data + 8, size - 8);
   if (g.be == BE_COLOUR)
     return size >= retro_serialize_size() && !memcmp(data, "TAMACO01", 8)
         && co_state_load((const uint8_t *)data + 8, size - 8);

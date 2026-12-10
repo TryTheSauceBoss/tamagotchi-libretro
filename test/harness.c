@@ -102,7 +102,7 @@ int main(int argc, char **argv)
     unsigned sec = frame / 60, sub = frame % 60;
     memset(pressed, 0, sizeof(pressed));
     for (i = 0; i < nev; i++)
-      if ((unsigned)ev_sec[i] == sec && sub < 6) pressed[ev_btn[i]] = 1;
+      if ((unsigned)ev_sec[i] == sec && sub < (getenv("PRESS") ? (unsigned)atoi(getenv("PRESS")) : 6u)) pressed[ev_btn[i]] = 1;
     p_retro_run();
     if (getenv("REALTIME")) { struct timespec ts = {0, 16666666}; nanosleep(&ts, NULL); }
     if (sub == 59 && (sec + 1) % every == 0) dump(argv[3], sec + 1);

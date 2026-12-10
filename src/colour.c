@@ -445,8 +445,12 @@ static uint8_t *ram_ptr(uint32_t a)
 static uint32_t io_read(uint32_t o, int size)
 {
   uint32_t v;
-  if (o >= 0x1900 && o < 0x1930)
+  if (o >= 0x1900 && o < 0x1930) {
+#ifdef CO_DEBUG
+    if (getenv("CO_RTCLOG")) fprintf(stderr, "rtc r%d %04X = %X pc=%07X\n", size, o, rtc_read(o & ~3u) >> (8 * (o & 3)), s.cpu.pc);
+#endif
     return rtc_read(o & ~3u) >> (8 * (o & 3));
+  }
   v = s.io[o];
   if (size >= 2) v |= (uint32_t)s.io[o + 1] << 8;
   if (size == 4) v |= (uint32_t)s.io[o + 2] << 16 | (uint32_t)s.io[o + 3] << 24;
