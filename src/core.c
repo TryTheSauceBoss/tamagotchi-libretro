@@ -38,6 +38,7 @@
 #include "conn.h"
 #include "colour.h"
 #include "meets.h"
+#include "smart.h"
 
 #define CORE_NAME    "Tamagotchi"
 #define CORE_VERSION "1.0.0"
@@ -62,7 +63,7 @@ static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
-enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE, BE_TAMAGO, BE_CONN, BE_COLOUR, BE_MEETS };
+enum backend { BE_NONE, BE_CLASSIC, BE_PARADISE, BE_TAMAGO, BE_CONN, BE_COLOUR, BE_MEETS, BE_SMART };
 enum pdz_phase { PDZ_KEY_SEARCH, PDZ_RUNNING, PDZ_FAILED };
 
 static struct {
@@ -1208,6 +1209,99 @@ static void meets_frame(void)
   }
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Tamagotchi Smart (GeneralPlus GPL951, u'nSP)                              */
+
+static void sm_write_save(void)
+{
+  size_t n = sm_save_size();
+  uint8_t *buf = (uint8_t *)malloc(n);
+  if (!buf)
+    return;
+  sm_save(buf);
+  write_file(g.save_path, buf, n);
+  free(buf);
+}
+
+static int smart_load(const uint8_t *data, size_t len)
+{
+  uint8_t *buf = NULL;
+  size_t blen = 0;
+  if (!sm_probe(data, len) || !sm_init(data, len))
+    return 0;
+  g.be = BE_SMART;
+  snprintf(g.model, sizeof(g.model), "Tamagotchi Smart");
+  g.w = SM_LCD_W;
+  g.h = SM_LCD_H;
+  make_save_path("smsav");
+  if (!sm_boot_ok())
+    osd("This Smart dump looks damaged: its boot checksum doesn't match, so it may not start", 600);
+  if (read_file(g.save_path, &buf, &blen)) {
+    if (sm_load_save(buf, blen)) {
+      sm_reset();
+      logf_(RETRO_LOG_INFO, "restored Smart save (%s)", g.save_path);
+    }
+    free(buf);
+  }
+  sm_set_wall((int64_t)local_now());
+  return 1;
+}
+
+/* The Smart's screen is touch sensitive in four corners: 1 upper left,
+ * 2 upper right, 4 lower left, 8 lower right.  Face buttons touch the
+ * corners (Y X / B A), the d-pad swipes, the pointer touches where it is. */
+static struct { unsigned from, to; int left; int prev; } sm_swipe;
+
+static void smart_frame(void)
+{
+  unsigned touch = 0, i;
+  int home, dir = 0;
+  const uint16_t *src;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_Y)) touch |= 1;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_X)) touch |= 2;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_B)) touch |= 4;
+  if (joy(RETRO_DEVICE_ID_JOYPAD_A)) touch |= 8;
+  if (input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) {
+    int px = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+    int py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+    touch |= (py < 0) ? (px < 0 ? 1u : 2u) : (px < 0 ? 4u : 8u);
+  }
+  /* d-pad: swipe along the top row (left/right) or the left column (up/down) */
+  if (joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) dir = 1;
+  else if (joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) dir = 2;
+  else if (joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) dir = 3;
+  else if (joy(RETRO_DEVICE_ID_JOYPAD_UP)) dir = 4;
+  if (dir && dir != sm_swipe.prev && !sm_swipe.left) {
+    static const unsigned from[5] = { 0, 1, 2, 1, 4 }, to[5] = { 0, 2, 1, 4, 1 };
+    sm_swipe.from = from[dir];
+    sm_swipe.to = to[dir];
+    sm_swipe.left = 16;
+  }
+  sm_swipe.prev = dir;
+  if (sm_swipe.left) {
+    touch |= sm_swipe.left > 8 ? sm_swipe.from : sm_swipe.to;
+    sm_swipe.left--;
+  }
+  home = joy(RETRO_DEVICE_ID_JOYPAD_START) || joy(RETRO_DEVICE_ID_JOYPAD_SELECT) ||
+         joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_R);
+  sm_set_input(touch, home);
+  sm_run_frame();
+  {
+    int16_t mono[AUDIO_FRAME];
+    sm_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+    for (i = 0; i < AUDIO_FRAME; i++)
+      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  }
+  src = sm_frame();
+  for (i = 0; i < SM_LCD_W * SM_LCD_H; i++)
+    g.fb[i] = src[i];
+  if (sm_save_dirty() && g.frames - g.last_save_frame >= 30 * FPS) {
+    g.last_save_frame = g.frames;
+    sm_write_save();
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* models we recognise but cannot run                                        */
 
@@ -1219,7 +1313,7 @@ static const char *unsupported_reason(const uint8_t *data, size_t len)
   if (len == 512 * 1024)
     return "Tamagotchi Connection: this dump is not one the core knows how to start";
   if (len >= 4 * 1024 * 1024)
-    return "This colour Tamagotchi (Smart, m!x?) is not emulated yet";
+    return "This colour Tamagotchi is not emulated yet";
   (void)data;
   return "Unrecognised Tamagotchi ROM";
 }
@@ -1322,7 +1416,7 @@ bool retro_load_game(const struct retro_game_info *game)
   if (!data || !len)
     return false;
 
-  if (cl_load(data, len) || tgo_load(data, len) || cn_load(data, len) || colour_load(data, len) || meets_load(data, len) || pdz_load(data, len)) {
+  if (cl_load(data, len) || tgo_load(data, len) || cn_load(data, len) || colour_load(data, len) || meets_load(data, len) || smart_load(data, len) || pdz_load(data, len)) {
     char msg[96];
     snprintf(msg, sizeof(msg), "%s", g.model);
     logf_(RETRO_LOG_INFO, "loaded %s (%u bytes)", g.model, (unsigned)len);
@@ -1361,6 +1455,9 @@ void retro_unload_game(void)
   } else if (g.be == BE_MEETS) {
     mt_write_save();
     mt_deinit();
+  } else if (g.be == BE_SMART) {
+    sm_write_save();
+    sm_deinit();
   } else if (g.be == BE_PARADISE) {
     if (g.search)
       pdz_key_search_free(g.search);
@@ -1394,6 +1491,8 @@ void retro_run(void)
     colour_frame();
   else if (g.be == BE_MEETS)
     meets_frame();
+  else if (g.be == BE_SMART)
+    smart_frame();
   else if (g.be == BE_PARADISE)
     pdz_frame_run();
 
@@ -1415,6 +1514,9 @@ void retro_reset(void)
   else if (g.be == BE_MEETS) {
     mt_reset();
     mt_set_wall((int64_t)local_now());
+  } else if (g.be == BE_SMART) {
+    sm_reset();
+    sm_set_wall((int64_t)local_now());
   }
   else if (g.be == BE_PARADISE && g.pdz)
     pdz_reset(g.pdz);
@@ -1435,11 +1537,18 @@ size_t retro_serialize_size(void)
     return 8 + co_state_size();
   if (g.be == BE_MEETS)
     return 8 + mt_state_size();
+  if (g.be == BE_SMART)
+    return 8 + sm_state_size();
   return 0;
 }
 
 bool retro_serialize(void *data, size_t size)
 {
+  if (g.be == BE_SMART && size >= retro_serialize_size()) {
+    memcpy(data, "TAMASM01", 8);
+    sm_state_save((uint8_t *)data + 8);
+    return true;
+  }
   if (g.be == BE_MEETS && size >= retro_serialize_size()) {
     memcpy(data, "TAMAMT01", 8);
     mt_state_save((uint8_t *)data + 8);
@@ -1469,6 +1578,9 @@ bool retro_serialize(void *data, size_t size)
 
 bool retro_unserialize(const void *data, size_t size)
 {
+  if (g.be == BE_SMART)
+    return size >= retro_serialize_size() && !memcmp(data, "TAMASM01", 8)
+        && sm_state_load((const uint8_t *)data + 8, size - 8);
   if (g.be == BE_MEETS)
     return size >= retro_serialize_size() && !memcmp(data, "TAMAMT01", 8)
         && mt_state_load((const uint8_t *)data + 8, size - 8);

@@ -1,6 +1,5 @@
 #include "gpl_ppu.h"
 #include <string.h>
-#include <stdlib.h>
 #define R(a) p->io[(a) - 0x7000]
 static uint16_t rw(ppu_t *p, uint32_t a) { return p->rd(p->user, a & 0x7ffffff); }
 static uint8_t mixc(uint8_t b, uint8_t t, uint8_t al) { return (uint8_t)(((0x20 - al) * b + al * t) >> 5); }
@@ -129,7 +128,7 @@ static void sprites(ppu_t *p, uint32_t sl, int prio, uint32_t gfx)
     bl >>= 1;
     if (r42 & 0x10) wpt = 8; else tile &= 0xffff;
     paloff = (attr & 0x0f00) >> 4;
-    if ((R(0x703A) & 1) && !getenv("NOPB")) paloff |= 0x100;
+    if (R(0x703A) & 1) paloff |= 0x100;
     if (attr & 0x8000) paloff |= 0x200;
     paloff = (paloff >> bpp) << bpp;
     for (k = 0; k < 2; k++) {
