@@ -50,6 +50,9 @@ typedef struct {
   int64_t rtc_off; /* seconds added to the host's local time of day */
   uint32_t rtc_stat; /* C0040054 interrupt flags */
   uint64_t rtc_half; /* half seconds counted since wall_cyc */
+  int64_t pmu_off;   /* PMU clock = host seconds + pmu_off */
+  uint32_t off;      /* powered down, waiting for a key or the alarm */
+  uint32_t pmu_init;
 } mt_state_t;
 
 static struct {
@@ -154,6 +157,8 @@ static void irq_update(void)
     if ((io_get(0xC0020000 + 32 * n) & 0xC000) == 0xC000) any = 1;
   S.irq_pend &= ~(1u | (1u << 7) | (1u << 14) | (1u << 26) | (1u << 28));
   if (S.rtc_stat & (io_get(0xC0040058) | 0x500)) S.irq_pend |= 1u;      /* IRQ 1 RTC */
+  S.irq_pend &= ~(1u << 2);
+  if (S.pmu[0x40] & S.pmu[0x50]) S.irq_pend |= 1u << 2;                /* IRQ 3 PMU */
   if (any) S.irq_pend |= 1u << 7;                                       /* IRQ 8 timers */
   if (S.adc_cnt && (io_get(0xC00C000C) & 0x4000)) S.irq_pend |= 1u << 14; /* IRQ 15 ADC fifo */
   if (S.ppu_stat & io_get(0xD0500188)) S.irq_pend |= 1u << 26;           /* IRQ 27 TFT */
@@ -224,6 +229,7 @@ static uint8_t spi_xfer(uint8_t in)
   return out;
 }
 
+static uint8_t *ptr(uint32_t a);
 /* ------------------------------------------------------------------------- */
 /* real-time clock (C0040000): +0 seconds, +4 minutes, +8 hours (0-23).       */
 /* It follows the host's local time; setting it in the game stores an offset. */
@@ -251,6 +257,11 @@ void mt_set_wall(int64_t local_epoch)
   M.wall_base = local_epoch;
   M.wall_cyc = M.cpu.cycles;
   S.rtc_half = 0;
+  if (!S.pmu_init) {
+    /* a fresh battery: the PMU clock starts from zero and the game asks for the time */
+    S.pmu_off = -local_epoch;
+    S.pmu_init = 1;
+  }
 }
 
 /* RTC interrupt flags: bit0 every half second, bit1 seconds, bit2 minutes,
@@ -266,9 +277,62 @@ static void rtc_run(void)
       uint32_t t = rtc_secs();
       S.rtc_stat |= 2;
       if (t % 60 == 0) S.rtc_stat |= 4;
+#ifdef MT_DEBUG
+      if (t % 60 == 0 && getenv("MTRTC")) { uint8_t *p = ptr(0xF800A694); fprintf(stderr, "minute t=%u en=%X cb:", t, io_get(0xC0040058)); for (int k = 0; k < 8; k++) fprintf(stderr, " %08X", p[4*k]|p[4*k+1]<<8|p[4*k+2]<<16|(uint32_t)p[4*k+3]<<24); fprintf(stderr, "\n"); }
+#endif
       if (t % 3600 == 0) S.rtc_stat |= 8;
       if (t == 0) S.rtc_stat |= 16;
     }
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* PMU (C0090000: +4 register, +8 data, +C command 2 read / 3 write).         */
+/* Registers 0x10-0x15 hold a 32768 Hz clock (seconds << 15, days included), */
+/* 0x20-0x25 the alarm in the same format, 0x40 flags, 0x50 interrupt enable */
+/* (IRQ 3), 0x80 and up battery-backed RAM the game keeps its sleep state in. */
+
+static int64_t host_secs(void)
+{
+  return M.wall_base + (int64_t)((M.cpu.cycles - M.wall_cyc) / MT_CLK);
+}
+static uint64_t pmu_time(void) { return (uint64_t)(host_secs() + S.pmu_off); }
+
+static uint64_t pmu_alarm(void)
+{
+  return (uint64_t)(S.pmu[0x21] >> 7) | (uint64_t)S.pmu[0x22] << 1 | (uint64_t)S.pmu[0x23] << 9
+       | (uint64_t)S.pmu[0x24] << 17 | (uint64_t)S.pmu[0x25] << 25;
+}
+
+static void pmu_check_alarm(void)
+{
+  if ((S.pmu[0x50] & 2) && pmu_alarm() && pmu_time() >= pmu_alarm())
+    S.pmu[0x40] |= 2;
+}
+
+static uint8_t pmu_read(uint32_t r)
+{
+  if ((r >= 0x10 && r <= 0x15) || (r >= 0x30 && r <= 0x35)) {
+    /* 0x10-0x15 set the clock, 0x30-0x35 read it back */
+    uint64_t v = pmu_time() << 15;
+    return (uint8_t)(v >> (8 * ((r & 0xF) - 0x0)));
+  }
+  if (r == 0) return S.pmu[0] & ~0x10u;
+  return S.pmu[r];
+}
+
+static void pmu_write(uint32_t r, uint8_t v)
+{
+#ifdef MT_DEBUG
+  if (getenv("MTPMU") && r >= 0x80) fprintf(stderr, "PMUW %02X=%02X pc=%08X lr=%08X t=%.1f\n", r, v, M.cpu.r[15], M.cpu.r[14], M.cpu.cycles / 48e6);
+#endif
+  if (r == 0x40) { S.pmu[0x40] &= v; return; }
+  S.pmu[r] = v;
+  if (r == 0x15) {
+    uint64_t t = (uint64_t)(S.pmu[0x11] >> 7) | (uint64_t)S.pmu[0x12] << 1 | (uint64_t)S.pmu[0x13] << 9
+               | (uint64_t)S.pmu[0x14] << 17 | (uint64_t)S.pmu[0x15] << 25;
+    S.pmu_off = (int64_t)t - host_secs();
+    S.pmu_init = 1;
   }
 }
 
@@ -283,7 +347,8 @@ static uint32_t io_read(uint32_t a)
   case 0xC0040008: return rtc_secs() / 3600;
   case 0xC004005C: return 0;
   case 0xC0040054: return S.rtc_stat;
-  case 0xC0000020: return (io_get(a) & ~0xE0u) | (S.keys & 0xE0);
+  case 0xC0000020:
+    return (io_get(a) & ~0xE0u) | (S.keys & 0xE0);
   case 0xC0150004: return io_get(a) & ~8u;
   case 0xC015000C: return S.spi_rx;
   case 0xD0000064: return 0;
@@ -295,11 +360,7 @@ static uint32_t io_read(uint32_t a)
   case 0xD0100038: return 0;
   case 0xD000003C: return (io_get(0xD000001C) & 0x8000) ? 2 : 1;
   case 0xC0090010: return 1;
-  case 0xC0090014: {
-    uint32_t r = io_get(0xC0090004) & 255, v = S.pmu[r];
-    if (r == 0) v &= ~0x10u;
-    return v;
-  }
+  case 0xC0090014: return pmu_read(io_get(0xC0090004) & 255);
   }
   if (a >= 0xC0020000 && a < 0xC00200C0) {
     timers_run();
@@ -360,7 +421,9 @@ static void io_written(uint32_t a, uint32_t v, uint32_t old)
   }
   if (a == 0xC0150008) S.spi_rx = spi_xfer((uint8_t)v);
   if (a == 0xC009000C && (v & 1))
-    S.pmu[io_get(0xC0090004) & 255] = (uint8_t)io_get(0xC0090008);
+    pmu_write(io_get(0xC0090004) & 255, (uint8_t)io_get(0xC0090008));
+  if (a == 0xD0000078 && !(v & 1) && (old & 1))
+    S.off = 1; /* power switch released: the CPU stops until a key or the alarm */
 }
 
 static uint32_t ior(uint32_t a, int sz)
@@ -430,30 +493,36 @@ static uint32_t find_idle(void)
   return 0;
 }
 
-void mt_reset(void)
+/* power on / wake-up: the boot ROM reloads the firmware into SDRAM; only the
+ * flash, the PMU (its clock and RAM) and the clocks survive */
+static void boot(void)
 {
   uint32_t vb = M.rom[4] | M.rom[5] << 8 | M.rom[6] << 16 | (uint32_t)M.rom[7] << 24;
-  uint8_t dirty[NSECT / 8];
-  int64_t off = S.rtc_off;
-  uint32_t k;
-  memcpy(dirty, S.dirty, sizeof(dirty));
-  memset(&S, 0, sizeof(S));
-  memcpy(S.dirty, dirty, sizeof(dirty));
-  S.rtc_off = off;
+  uint64_t cyc = M.cpu.cycles;
+  memset(S.io_a, 0, sizeof(S.io_a));
+  memset(S.io_v, 0, sizeof(S.io_v));
+  S.irq_pend = S.ppu_stat = S.adc_cnt = S.rtc_stat = 0;
+  memset(S.tacc, 0, sizeof(S.tacc));
+  S.tlast = cyc;
+  S.spi_cs = S.spi_cmd = S.spi_rx = 0;
+  S.spi_n = S.spi_addr = 0;
+  S.off = 0;
   memset(M.sdram, 0, SDRAM_SIZE);
   memset(M.sram, 0, SRAM_SIZE);
   memcpy(M.sdram, M.flash, M.flen);
-  (void)k;
   memset(&M.cpu, 0, sizeof(M.cpu));
   M.cpu.rd8 = r8; M.cpu.rd16 = r16; M.cpu.rd32 = r32;
   M.cpu.wr8 = w8; M.cpu.wr16 = w16; M.cpu.wr32 = w32;
   M.cpu.page = M.page;
   M.cpu.cp15_vbase = vb;
   arm9_reset(&M.cpu, vb);
-  M.wall_cyc = 0;
-  S.next_vb = VB_CYCLES;
+  M.cpu.cycles = cyc;
   S.idle_pc = find_idle();
-  memset(M.fb, 0xFF, sizeof(M.fb));
+}
+
+void mt_reset(void)
+{
+  boot();
 }
 
 int mt_init(const uint8_t *data, size_t len)
@@ -471,8 +540,11 @@ int mt_init(const uint8_t *data, size_t len)
   M.flen = len;
   for (i = 0; i < SDRAM_SIZE >> 12; i++) M.page[(SDRAM_BASE >> 12) + i] = M.sdram + (i << 12);
   for (i = 0; i < SRAM_SIZE >> 12; i++) M.page[(SRAM_BASE >> 12) + i] = M.sram + (i << 12);
-  memset(S.dirty, 0, sizeof(S.dirty));
-  mt_reset();
+  memset(&S, 0, sizeof(S));
+  memset(&M.cpu, 0, sizeof(M.cpu));
+  S.next_vb = VB_CYCLES;
+  memset(M.fb, 0, sizeof(M.fb));
+  boot();
   return 1;
 }
 
@@ -493,6 +565,11 @@ static void vblank(void)
   uint32_t fb = io_get(0xD050033C), i;
   uint8_t *p;
   S.ppu_stat |= 0x2000;
+  /* backlight: timer 1 in PWM mode; when it stops the screen is dark */
+  if (!(io_get(0xC0020020) & 0x2000) || !(io_get(0xC0020024) & 0x4000)) {
+    memset(M.fb, 0, sizeof(M.fb));
+    return;
+  }
   if (!fb || !(p = ptr(fb)) || !ptr(fb + MT_LCD_W * MT_LCD_H * 2 - 1)) return;
   for (i = 0; i < MT_LCD_W * MT_LCD_H; i++)
     M.fb[i] = (uint16_t)(p[2 * i] | p[2 * i + 1] << 8);
@@ -503,11 +580,23 @@ void mt_run_frame(void)
   M.frame_start = S.next_vb - VB_CYCLES;
   M.ev_start_f = M.cur_f;
   M.nev = 0;
+  if (S.off) {
+    /* asleep: screen dark, CPU stopped; a button or the PMU alarm wakes it */
+    M.cpu.cycles = S.next_vb;
+    S.next_vb += VB_CYCLES;
+    if (M.cpu.cycles >= rtc_next()) rtc_run();
+    pmu_check_alarm();
+    memset(M.fb, 0, sizeof(M.fb));
+    M.cur_f = 0;
+    if (S.keys || (S.pmu[0x40] & S.pmu[0x50]))
+      boot();
+    return;
+  }
 #ifdef MT_DEBUG
   if (getenv("MTPC")) fprintf(stderr, "frame pc=%08X cpsr=%X cyc=%llu pend=%X mask=%X\n", M.cpu.r[15], M.cpu.cpsr, (unsigned long long)M.cpu.cycles, S.irq_pend, io_get(0xD0100030));
 #endif
   uint64_t end = S.next_vb;
-  while (M.cpu.cycles < end) {
+  while (M.cpu.cycles < end && !S.off) {
     int k;
     for (k = 0; k < 16; k++) {
       if (M.cpu.r[15] == S.idle_pc && S.idle_pc) {
@@ -523,7 +612,23 @@ void mt_run_frame(void)
         }
       }
 #ifdef MT_DEBUG
-      if (getenv("MTTR") && M.cpu.r[15] >= strtoul(getenv("MTTR"),0,16) && M.cpu.r[15] < strtoul(getenv("MTTR"),0,16) + 4 && M.cpu.cycles > 2400000000ull)
+      if (M.cpu.r[15] == 0x2000CCE0 && getenv("MTPRINTF")) {
+        char buf[512]; int o = 0, ai = 1; uint32_t f = M.cpu.r[0]; uint8_t *p;
+        for (; o < 500 && (p = ptr(f)) && *p; f++) {
+          if (*p == '%') { uint32_t v; char spec;
+            f++; while ((p = ptr(f)) && ((*p >= '0' && *p <= '9') || *p == 'l' || *p == '-' || *p == ' ')) f++;
+            spec = p ? (char)*p : 'd';
+            v = ai < 4 ? M.cpu.r[ai] : M.cpu.rd32(0, M.cpu.r[13] + 4 * (ai - 4)); ai++;
+            if (spec == 's') { uint8_t *q = ptr(v); while (q && *q && o < 500) buf[o++] = (char)*q++; }
+            else o += snprintf(buf + o, 512 - o, spec == 'x' || spec == 'X' ? "%x" : "%d", v);
+          } else if (*p != '\r') buf[o++] = (char)*p;
+        }
+        buf[o < 511 ? o : 511] = 0;
+        fprintf(stderr, "PF[%.1f] %s%s", M.cpu.cycles / 48e6, buf, o && buf[o - 1] == '\n' ? "" : "\n");
+      }
+      static uint32_t trpc = 1;
+      if (trpc == 1) trpc = getenv("MTTR") ? (uint32_t)strtoul(getenv("MTTR"), 0, 16) : 0;
+      if (trpc && M.cpu.r[15] == trpc && M.cpu.cycles > 2400000000ull)
         fprintf(stderr, "T %08X r3=%08X r4=%X r5=%X cpsr=%X\n", M.cpu.r[15], M.cpu.r[3], M.cpu.r[4], M.cpu.r[5], M.cpu.cpsr);
 #endif
       arm9_step(&M.cpu);
@@ -532,6 +637,7 @@ void mt_run_frame(void)
     if (M.cpu.cycles >= rtc_next()) rtc_run();
     if (M.cpu.cycles >= S.next_vb) {
       S.next_vb += VB_CYCLES;
+      pmu_check_alarm();
       vblank();
     }
     if (irq_number()) {
@@ -587,7 +693,7 @@ static uint32_t ndirty(void)
 size_t mt_save_size(void)
 {
   uint32_t i;
-  size_t n = 20;
+  size_t n = 20 + 8 + 256;
   for (i = 0; i < NSECT; i++)
     if ((S.dirty[i / 8] >> (i % 8) & 1) && (size_t)i * SECT < M.flen)
       n += 4 + (sect_blank(i) ? 0 : SECT);
@@ -597,10 +703,16 @@ size_t mt_save_size(void)
 void mt_save(uint8_t *o)
 {
   uint32_t i, n = ndirty();
-  memcpy(o, "MTSAVE02", 8);
+  memcpy(o, "MTSAVE03", 8);
   memcpy(o + 8, &n, 4);
   memcpy(o + 12, &S.rtc_off, 8);
-  o += 20;
+  memcpy(o + 20, &S.pmu_off, 8); /* PMU clock = host time + offset: it keeps running while closed */
+  memcpy(o + 28, S.pmu, 256);
+  /* Closing the core while the toy is awake: store it as asleep (SleepInfo[2]),
+   * so the next start is a wake-up that reloads the game's last flash save
+   * instead of the battery-change menu.  Only once it has slept before. */
+  if (!S.off && S.pmu[0x81]) o[28 + 0x82] = 1;
+  o += 20 + 8 + 256;
   for (i = 0; i < NSECT; i++) {
     if (!(S.dirty[i / 8] >> (i % 8) & 1) || (size_t)i * SECT >= M.flen) continue;
     if (sect_blank(i)) {
@@ -619,9 +731,10 @@ void mt_save(uint8_t *o)
 int mt_load_save(const uint8_t *in, size_t len)
 {
   uint32_t n, i;
-  int v2;
-  if (len < 12 || (memcmp(in, "MTSAVE01", 8) && memcmp(in, "MTSAVE02", 8))) return 0;
-  v2 = in[7] == '2';
+  int v2, v3;
+  if (len < 12 || (memcmp(in, "MTSAVE01", 8) && memcmp(in, "MTSAVE02", 8) && memcmp(in, "MTSAVE03", 8))) return 0;
+  v2 = in[7] >= '2';
+  v3 = in[7] >= '3';
   memcpy(&n, in + 8, 4);
   {
     const uint8_t *end = in + len;
@@ -629,6 +742,13 @@ int mt_load_save(const uint8_t *in, size_t len)
       if (len < 20) return 0;
       memcpy(&S.rtc_off, in + 12, 8);
       in += 8;
+    }
+    if (v3) {
+      if (len < 20 + 8 + 256) return 0;
+      memcpy(&S.pmu_off, in + 12, 8);
+      memcpy(S.pmu, in + 20, 256);
+      S.pmu_init = 1;
+      in += 8 + 256;
     }
     in += 12;
     for (i = 0; i < n; i++) {

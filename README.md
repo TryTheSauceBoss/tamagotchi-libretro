@@ -9,7 +9,7 @@ picks the right emulator:
 | Tamagotchi Angel, Mothra, other E0C6S48 devices | 16 KB | TamaLIB (E0C6S48 mode) |
 | TamaTown Tama-Go | 640 KB | This core's own 6502 + GeneralPlus hardware model (no sound yet) |
 | Tamagotchi iD, iD L, P's, 4U / 4U+ (experimental) | 8 MB flash dump, or 4 MB firmware image | This core's own Epson S1C33 CPU + board model (colour LCD, buttons, clock, beeps and melodies, flash saves) |
-| Tamagotchi Meets / On (experimental) | 8 MB `fw_tg18_*.bin` firmware (all EN and JP versions) | This core's own ARMv5TE CPU + GeneralPlus board model (colour LCD, buttons, real-time clock, piezo sound, flash saves) |
+| Tamagotchi Meets / On (experimental) | 8 MB `fw_tg18_*.bin` firmware (all EN and JP versions) | This core's own ARMv5TE CPU + GeneralPlus board model (colour LCD, buttons, real-time clock, sleep/wake, piezo sound, flash saves). Like the real toy, the screen goes dark when it sleeps: press any button to wake it |
 | Tamagotchi Connection V3 (US/EU) | 512 KB | This core's own 6502 + Connection hardware model (LCD, buzzer, EEPROM, clock) |
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (no sound, camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |

@@ -1151,7 +1151,7 @@ static void mt_write_save(void)
 {
   size_t n = mt_save_size();
   uint8_t *buf;
-  if (n <= 20)
+  if (n <= 20 + 8 + 256)
     return;
   buf = (uint8_t *)malloc(n);
   if (!buf)
