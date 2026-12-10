@@ -34,8 +34,8 @@
 #define UNSP_LREG_I(reg) (((U->m_r[REG_SR] << 6) & 0x3f0000) | U->m_r[reg])
 #define BIT(x, n) (((x) >> (n)) & 1)
 #define SWAP32(a, b) do { uint32_t t_ = (a); (a) = (b); (b) = t_; } while (0)
-#define UNSP_FATAL(...) do { U->bad_op++; if (U->bad_op < 20) fprintf(stderr, "bad op %04X at %06X\n", (unsigned)op, (unsigned)UNSP_LPC); } while (0)
-#define unimplemented_opcode(U, op, ...) do { (U)->bad_op++; if ((U)->bad_op < 20) fprintf(stderr, "unimpl op %04X at %06X\n", (unsigned)(op), (unsigned)(((U->m_r[REG_SR] & 0x3f) << 16) | U->m_r[REG_PC])); } while (0)
+#define UNSP_FATAL(...) do { U->bad_op++; } while (0)
+#define unimplemented_opcode(U, ...) do { (U)->bad_op++; } while (0)
 
 static int countl_one16(uint16_t v) { int n = 0; while (n < 16 && (v & (0x8000 >> n))) n++; return n; }
 static int countl_zero16(uint16_t v) { int n = 0; while (n < 16 && !(v & (0x8000 >> n))) n++; return n; }
@@ -126,7 +126,7 @@ static inline void trigger_fiq(unsp_t *U)
 
 	push(U, U->m_r[REG_PC], &U->m_r[REG_SP]);
 	push(U, U->m_r[REG_SR], &U->m_r[REG_SP]);
-	U->m_r[REG_PC] = read16(U, U->vectorbase + 0x06);
+	U->m_r[REG_PC] = U->vec ? U->vec(U->user, 0x06) : read16(U, U->vectorbase + 0x06);
 	U->m_r[REG_SR] = 0;
 }
 
@@ -148,7 +148,7 @@ static inline void trigger_irq(unsp_t *U, int line)
 	if (U->m_ine)
 		U->m_pri = line;
 
-	U->m_r[REG_PC] = read16(U, U->vectorbase + 0x08 + line);
+	U->m_r[REG_PC] = U->vec ? U->vec(U->user, 0x08 + line) : read16(U, U->vectorbase + 0x08 + line);
 	U->m_r[REG_SR] = 0;
 }
 
@@ -1984,7 +1984,7 @@ void unsp_reset(unsp_t *U)
 {
   int i;
   for (i = 0; i < 16; i++) U->m_r[i] = i < U->numregs ? 0 : 0xdeadbeef;
-  U->m_r[REG_PC] = read16(U, 0xfff0 + 0x7);
+  U->m_r[REG_PC] = U->vec ? U->vec(U->user, 0x07) : read16(U, 0xfff0 + 0x7);
   U->m_enable_irq = U->m_enable_fiq = 0;
   U->m_fir_move = 1;
   U->m_sb = U->m_aq = U->m_fra = U->m_bnk = U->m_ine = 0;
@@ -2006,6 +2006,7 @@ int unsp_run(unsp_t *U, int cycles)
   U->m_icount = cycles;
   while (U->m_icount >= 0) {
     const uint32_t op = read16(U, UNSP_LPC);
+    if (U->trace) U->trace(U->user, UNSP_LPC);
     add_lpc(U, 1);
     execute_one(U, op);
     if (op != 0x9a98) check_irqs(U);

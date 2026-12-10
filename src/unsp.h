@@ -20,12 +20,15 @@ typedef struct unsp {
   int iso, numregs;
   uint32_t bad_op;
   uint16_t vectorbase;
+  /* optional: supplies the vector at vectorbase + n (n = 5..15) instead of a memory read */
+  uint16_t (*vec)(void *user, unsigned n);
   uint64_t cycles;
   /* memory: 16-bit words, 22-bit word address (not saved) */
   void *user;
   uint16_t (*rd)(void *user, uint32_t addr);
   void (*wr)(void *user, uint32_t addr, uint16_t v);
   uint16_t (*irq_vector)(void *user, int line); /* optional: returns vector offset */
+  void (*trace)(void *user, uint32_t pc); /* optional, called before each instruction */
 } unsp_t;
 
 void unsp_reset(unsp_t *c);
