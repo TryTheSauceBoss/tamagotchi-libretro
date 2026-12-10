@@ -1,4 +1,5 @@
 #include "unsp.h"
+#include "gpl_ppu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,7 @@ static uint16_t io[0x1000];
 static uint16_t bank;
 static long nlog, maxlog=200000; static long logfrom;
 static unsp_t c;
+static ppu_t ppu;
 static uint16_t adcv=0x0C00;
 #define SYSCLK 48000000ull
 static const uint16_t T_CTL[8]={0x7A00,0x7A08,0x7A10,0x7A18,0x7A20,0x7A21,0x78E0,0x78E8};
@@ -84,6 +86,8 @@ static int quiet(uint32_t a){ return qmap[a&0xfff]; }
 static uint16_t spiw(uint32_t woff){ size_t b=(size_t)woff*2 % spisz; return spi[b]|spi[b+1]<<8; }
 static uint16_t rd(void*u,uint32_t a){
   if(a<0x2800) return ram[a];
+  if(a>=0x7300&&a<0x7400) return ppu.pal[((a-0x7300)|((io[0x03A]&0xc)<<6))&0x3ff];
+  if(a>=0x7400&&a<0x7800) return io[0x07E]==1? ppu.spr[(a-0x7400+0x400)&0x7ff] : ppu.spr[a-0x7400];
   if(a>=0x7000&&a<0x8000){ uint16_t v=io[a-0x7000];
     if(a==0x79A1 && (v&0x40)) v|=0x8080;
     if(a==0x79A2) v=adcv;
@@ -115,12 +119,14 @@ static uint16_t rd(void*u,uint32_t a){
 }
 static void wr(void*u,uint32_t a,uint16_t v){
   if(a<0x2800){ ram[a]=v; return; }
+  if(a>=0x7300&&a<0x7400){ ppu.pal[((a-0x7300)|((io[0x03A]&0xc)<<6))&0x3ff]=v; return; }
+  if(a>=0x7400&&a<0x7800){ if(io[0x07E]==1) ppu.spr[(a-0x7400+0x400)&0x7ff]=v; else if(io[0x07E]==0) ppu.spr[a-0x7400]=v; return; }
   if(a>=0x7000&&a<0x8000){ io[a-0x7000]=v; if(a==0x7810) bank=v;
     if(a==0x7B41) spifc_cmd(v);
     if(a>=0x7940&&a<0x7950) spi0_t=c.cycles;
     if(a==0x780C) halted=1;
     if(a==0x7063) vstat&=~v;
-    if(a==0x7072){ int dst=io[0x071]&0x3ff, sz=v&0x3ff; for(int k=0;k<=sz;k++){ uint16_t d=rd(0,io[0x070]+k); if(dst+k<0x400) io[0x400+dst+k]=d; } io[0x072]=0; if(io[0x062]&4) vstat|=4; }
+    if(a==0x7072){ int dst=io[0x071]&0x3ff, sz=v&0x3ff; for(int k=0;k<=sz;k++){ uint16_t d=rd(0,io[0x070]+k); if(dst+k<0x400) wr(0,0x7400+dst+k,d); } io[0x072]=0; if(io[0x062]&4) vstat|=4; }
     if(a>=0x78B0&&a<=0x78B2){ int n=a-0x78B0; if(v&0x8000) tbctl[n]=v&0x7fff; else tbctl[n]=(tbctl[n]&0x8000)|v; if(v&0x2000){ uint64_t p=tb_period(n); tbnext[n]=p?c.cycles+p:0; } }
     { int n; if((n=tfind(T_CTL,a))>=0){ timers_run(); uint16_t o=tctl[n]; if(v&0x8000) o&=0x7fff; if((v&0x2000)&&!(o&0x2000)){ tcnt[n]=tpre[n]; tacc[n]=0; } tctl[n]=(o&0x8000)|(v&0x7fff); } else if((n=tfind(T_PRE,a))>=0){ tpre[n]=v; } }
     if(a>=0x7A80&&a<0x7A90){ int ch=(a>>3)&1,o=a&7; dmap[ch][o]=v; if(o==3){ dlat[ch]=1; if(dmap[ch][0]&1) dma_go(ch);} if(o==0&&(v&1)&&dlat[ch]) dma_go(ch); }
@@ -132,17 +138,21 @@ static void wr(void*u,uint32_t a,uint16_t v){
     if(c.cycles>=(uint64_t)logfrom && nlog++<maxlog) printf("W %04X <- %04X pc=%06X\n",a,v,unsp_pc(&c)); return; }
   if(c.cycles>=(uint64_t)logfrom && nlog++<maxlog) printf("BADW %06X <- %04X pc=%06X\n",a,v,unsp_pc(&c));
 }
+static uint16_t ppurd(void*u,uint32_t a){ if(a<0x9000) return rd(u,a); return spiw(a-0x9000); }
+static long fevery; static int nfr;
+static void dumpframe(void){ if(getenv("SPRDUMP")){ printf("frame %d\n",nfr); for(int n=0;n<0x60;n++){ uint16_t*e=&ppu.spr[4*n]; if(e[0]) printf(" s%02d tile=%04X x=%d y=%d attr=%04X ext=%04X\n",n,e[0],(int16_t)e[1],(int16_t)e[2],e[3],ppu.spr[0x400+n]); } } if(getenv("REGDUMP")){ for(int a=0x7000;a<0x7030;a++) printf("%04X=%04X%s",a,io[a-0x7000],(a&7)==7?"\n":" "); printf("7F=%04X 42=%04X 3A=%04X 30=%04X 2A=%04X 7E=%04X\n",io[0x7F],io[0x42],io[0x3A],io[0x30],io[0x2A],io[0x7E]); } static uint32_t buf[320*240]; ppu_render(&ppu,buf,320,240); char nm[64]; sprintf(nm,"fr%04d.ppm",nfr++); FILE*o=fopen(nm,"wb"); fprintf(o,"P6 320 240 255\n"); for(int i=0;i<320*240;i++){ fputc(buf[i]>>16,o); fputc(buf[i]>>8,o); fputc(buf[i],o);} fclose(o); }
 int main(int argc,char**argv){
   FILE*f=fopen(argv[1],"rb"); fseek(f,0,2); spisz=ftell(f); rewind(f); spi=malloc(spisz); fread(spi,1,spisz,f); fclose(f);
   long steps=atol(argv[2]);
   if(getenv("LOGFROM")) logfrom=atol(getenv("LOGFROM"));
   if(getenv("QUIET")){ char*q=getenv("QUIET"); while(*q){ unsigned x=strtoul(q,&q,16); qmap[x&0xfff]=1; if(*q==',')q++; else break; } }
   if(getenv("ADCV")) adcv=strtoul(getenv("ADCV"),0,16);
+  ppu.rd=ppurd; ppu.io=io; if(getenv("FRAMES")) fevery=atol(getenv("FRAMES"));
   c.rd=rd; c.wr=wr; c.numregs=16; c.iso=20; c.vectorbase=0xfff0;
   unsp_reset(&c);
   printf("reset pc=%06X\n",unsp_pc(&c));
   long trace0=getenv("TRACE")?atol(getenv("TRACE")):-1, tracen=getenv("TRACEN")?atol(getenv("TRACEN")):30; int samp=getenv("SAMPLE")!=0;
-  for(long i=0;i<steps;i++){ if((i&31)==0){ timers_run(); tb_run(); if(c.cycles>=next_vb){ next_vb+=800000; vstat|=1; frames++; } irq_update(); }
+  for(long i=0;i<steps;i++){ if((i&31)==0){ timers_run(); tb_run(); if(c.cycles>=next_vb){ next_vb+=800000; vstat|=1; frames++; if(fevery&&frames%fevery==0) dumpframe(); } irq_update(); }
     if(halted){ if(c.m_sirq){ halted=0; } else { c.cycles+=64; continue; } } if(trace0>=0&&i>=trace0&&i<trace0+tracen) printf("T pc=%06X sp=%04X r1=%04X r2=%04X r3=%04X r4=%04X bp=%04X sr=%04X op=%04X\n",unsp_pc(&c),c.m_r[0],c.m_r[1],c.m_r[2],c.m_r[3],c.m_r[4],c.m_r[5],c.m_r[6],rd(0,unsp_pc(&c))); unsp_run(&c,0); if(samp&&i%1000000==0) printf("S %ld pc=%06X\n",i,unsp_pc(&c)); }
   printf("end pc=%06X bad=%u cyc=%llu\n",unsp_pc(&c),c.bad_op,(unsigned long long)c.cycles);
 }
