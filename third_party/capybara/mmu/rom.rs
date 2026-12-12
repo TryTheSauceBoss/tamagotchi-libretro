@@ -1,4 +1,5 @@
 use alloc::{vec, vec::Vec};
+#[derive(Clone)]
 pub struct BootRom {
     pub data: Vec<u8>,
     pub is_hidden: bool,

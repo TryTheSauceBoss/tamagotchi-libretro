@@ -797,12 +797,20 @@ static void link_write_save(void)
 }
 
 /* carry what each console sent over to the other */
+static unsigned link_ticks;
+
 static void link_trace(char dir, const uint8_t *b, size_t n)
 {
   size_t i;
-  fprintf(stderr, "LINK %c %u:", dir, (unsigned)n);
+  const char *mode = getenv("TAMA_LINK_TRACE");
+  fprintf(stderr, "LINK %c %u @%u:", dir, (unsigned)n, link_ticks);
   for (i = 0; i < n && i < 48; i++)
     fputc(b[i] >= 32 && b[i] < 127 ? b[i] : '.', stderr);
+  if (mode && !strcmp(mode, "hex")) {
+    fputs(" |", stderr);
+    for (i = 0; i < n && i < 64; i++)
+      fprintf(stderr, "%02x", b[i]);
+  }
   fputc('\n', stderr);
 }
 
@@ -812,6 +820,7 @@ static void link_exchange(void)
   size_t n;
   static int trace = -1;
   if (trace < 0) trace = getenv("TAMA_LINK_TRACE") != NULL;
+  link_ticks++;
   while ((n = pdz_link_take(g.pdz, buf, sizeof(buf))) > 0) {
     if (trace) link_trace('>', buf, n);
     pdz_link_give(g.pdz2, buf, n);
@@ -1012,6 +1021,14 @@ static void pdz_search_screen(uint64_t done)
   text_center(112, "ONLY HAPPENS ONCE", rgb(0xA0, 0xA0, 0xC0), 1);
 }
 
+/* Wall clock for the running Paradise consoles. test/drive.c can move it
+   forward (TAMA_TEST_CLOCK_SHIFT, seconds) to skip naps and nights. */
+static uint64_t pdz_wall(void)
+{
+  const char *shift = getenv("TAMA_TEST_CLOCK_SHIFT");
+  return (uint64_t)time(NULL) + (uint64_t)(shift ? atol(shift) : 0);
+}
+
 static void pdz_frame_run(void)
 {
   uint8_t mask = 0;
@@ -1096,9 +1113,9 @@ static void pdz_frame_run(void)
     g.prev_dial_dir = dir;
   }
 
-  pdz_clock(g.pdz, (uint64_t)time(NULL));
+  pdz_clock(g.pdz, pdz_wall());
   if (g.pdz2)
-    pdz_clock(g.pdz2, (uint64_t)time(NULL));
+    pdz_clock(g.pdz2, pdz_wall());
   {
     /* Wall clock for the Pix RTC chip, in local time. */
     time_t now = time(NULL);
@@ -1670,6 +1687,66 @@ void retro_set_audio_sample(retro_audio_sample_t cb) { (void)cb; }
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_cb = cb; }
 void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
 void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
+
+/* Test hook (test/drive.c): keeps in-memory snapshots of the running Paradise
+   consoles. Not part of the libretro API; frontends never call it. */
+RETRO_API int retro_tama_test_snapshot(int slot, int load);
+RETRO_API int retro_tama_test_snapshot(int slot, int load)
+{
+  static Paradise *snaps[8][2];
+  int i;
+  Paradise *m[2];
+  if (slot < 0 || slot >= 8 || !g.pdz) return 0;
+  m[0] = g.pdz; m[1] = g.pdz2;
+  for (i = 0; i < 2; i++) {
+    if (!m[i]) continue;
+    if (load) {
+      if (!snaps[slot][i]) return 0;
+      pdz_snapshot_load(m[i], snaps[slot][i]);
+    } else {
+      pdz_snapshot_free(snaps[slot][i]);
+      snaps[slot][i] = pdz_snapshot(m[i]);
+    }
+  }
+  return 1;
+}
+
+/* Test hooks (test/drive.c): put bytes on the main console's link line and
+   read what it sent, for a console running alone. */
+RETRO_API int retro_tama_test_dump(int which, const char *path);
+RETRO_API int retro_tama_test_dump(int which, const char *path)
+{
+  /* "path@hexaddr+hexlen": memory as the CPU sees it; plain path: raw flash */
+  const char *at = strchr(path, '@');
+  if (at) {
+    char file[256];
+    unsigned long addr = 0, len = 0;
+    uint8_t *buf;
+    FILE *f;
+    snprintf(file, sizeof(file), "%.*s", (int)(at - path), path);
+    sscanf(at + 1, "%lx+%lx", &addr, &len);
+    buf = (uint8_t *)malloc(len ? len : 1);
+    if (!buf) return 0;
+    pdz_debug_read(which ? g.pdz2 : g.pdz, (uint32_t)addr, buf, len);
+    f = fopen(file, "wb");
+    if (f) { fwrite(buf, 1, len, f); fclose(f); }
+    free(buf);
+    return f != NULL;
+  }
+  return pdz_debug_dump_flash(which ? g.pdz2 : g.pdz, path);
+}
+
+RETRO_API void retro_tama_test_give(const uint8_t *data, size_t len);
+RETRO_API void retro_tama_test_give(const uint8_t *data, size_t len)
+{
+  if (g.pdz) pdz_link_give(g.pdz, data, len);
+}
+
+RETRO_API size_t retro_tama_test_take(uint8_t *out, size_t cap);
+RETRO_API size_t retro_tama_test_take(uint8_t *out, size_t cap)
+{
+  return g.pdz && !g.pdz2 ? pdz_link_take(g.pdz, out, cap) : 0;
+}
 
 void retro_init(void)
 {

@@ -1,4 +1,5 @@
 use alloc::{vec, vec::Vec};
+#[derive(Clone)]
 pub struct SpiFlash {
     pub data: Vec<u8>,
     pub size: usize,

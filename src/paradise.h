@@ -19,6 +19,11 @@ void pdz_destroy(Paradise *m);
 int32_t pdz_is_my_lab(const Paradise *m);
 void pdz_run(Paradise *m, uint32_t micros);
 /* two linked consoles at once, on two threads */
+Paradise *pdz_snapshot(const Paradise *m);
+void pdz_snapshot_load(Paradise *m, const Paradise *snap);
+void pdz_snapshot_free(Paradise *snap);
+void pdz_debug_read(Paradise *m, uint32_t addr, uint8_t *out, size_t len);
+int pdz_debug_dump_flash(const Paradise *m, const char *path);
 void pdz_run_pair(Paradise *a, Paradise *b, uint32_t micros);
 void pdz_buttons(Paradise *m, uint8_t mask);
 void pdz_dial(Paradise *m, int32_t delta);

@@ -4,6 +4,7 @@ use alloc::{vec, vec::Vec};
 /// Le bootrom y recopie le code utilisateur dechiffre depuis la flash, puis
 /// saute dessus. C'est donc la que vit la table de vecteurs du firmware, ce qui
 /// explique les adresses de handlers tres basses vues dans le dump.
+#[derive(Clone)]
 pub struct Pram {
     pub data: Vec<u8>,
     pub loaded: bool,
