@@ -170,8 +170,9 @@ when RetroArch is closed.
 ## Building
 
 GitHub Actions builds Android arm64, Windows x64 and Linux x64 on every push
-(see `.github/workflows/build.yml`) and publishes them on the
-[Latest build](../../releases/tag/latest) release page. Locally: `make` (needs a C compiler and Rust).
+(see `.github/workflows/build.yml`). Each push to main leaves a draft release
+(`Build <commit>`) that only the maintainer can see; it becomes downloadable on
+the [releases](../../releases) page once published. Locally: `make` (needs a C compiler and Rust).
 
 ## Credits and licences
 
