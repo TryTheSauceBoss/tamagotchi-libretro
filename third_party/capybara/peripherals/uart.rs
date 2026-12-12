@@ -53,6 +53,12 @@ pub struct UartController {
     pub rx_jetes: u64,
     tx_phase: u64,
     rx_phase: u64,
+    /// Cycles since the receive FIFO last changed while holding bytes. After
+    /// four character times the controller raises its character timeout
+    /// interrupt, as a 16550 does, so a short line below the trigger level
+    /// still reaches the firmware.
+    rx_attente: u64,
+    rx_timeout: bool,
 }
 
 impl Default for UartController {
@@ -83,6 +89,8 @@ impl Default for UartController {
             rx_jetes: 0,
             tx_phase: 0,
             rx_phase: 0,
+            rx_attente: 0,
+            rx_timeout: false,
         }
     }
 }
@@ -147,6 +155,8 @@ impl UartController {
                     self.dll as u32
                 } else {
                     let b = self.rx_fifo.pop_front().unwrap_or(0);
+                    self.rx_attente = 0;
+                    self.rx_timeout = false;
                     self.evaluer_irq();
                     b as u32
                 }
@@ -304,8 +314,23 @@ impl UartController {
                     break;
                 };
                 self.rx_fifo.push_back(b);
+                self.rx_attente = 0;
+                self.rx_timeout = false;
             }
             self.rx_phase = 0;
+        }
+
+        // Character timeout: bytes waiting below the trigger level for four
+        // character times.
+        if self.rx_fifo.is_empty() {
+            self.rx_attente = 0;
+            self.rx_timeout = false;
+        } else if !self.rx_timeout {
+            self.rx_attente = self.rx_attente.saturating_add(cycles as u64);
+            let caractere = seuil / baud.max(1) as u64;
+            if self.rx_attente >= 4 * caractere.max(1) {
+                self.rx_timeout = true;
+            }
         }
 
         self.evaluer_irq();
@@ -326,6 +351,8 @@ impl UartController {
     pub fn reinitialiser(&mut self) {
         self.tx_fifo.clear();
         self.rx_fifo.clear();
+        self.rx_attente = 0;
+        self.rx_timeout = false;
         self.tx_phase = 0;
         self.rx_phase = 0;
     }
@@ -358,6 +385,8 @@ impl UartController {
             valeur |= 0x06; // RLS
         } else if self.rda_active() {
             valeur |= 0x04; // RDA
+        } else if self.cti_active() {
+            valeur |= 0x0C; // character timeout
         } else if (self.ier & 0x10) != 0 && self.tx_fifo.is_empty() {
             valeur |= 0x0E; // TEMT
         } else if (self.ier & 0x02) != 0 && self.tx_fifo.len() < UART_FIFO_DEPTH {
@@ -398,11 +427,15 @@ impl UartController {
         self.rx_fifo.len() >= seuil
     }
 
+    fn cti_active(&self) -> bool {
+        self.rx_timeout && (self.ier & 0x01) != 0 && !self.rx_fifo.is_empty()
+    }
+
     fn evaluer_irq(&mut self) {
         let rls = (self.ier & 0x04) != 0 && (self.lsr() & 0x9E) != 0;
         let thre = (self.ier & 0x02) != 0 && self.tx_fifo.len() < UART_FIFO_DEPTH;
         let temt = (self.ier & 0x10) != 0 && self.tx_fifo.is_empty();
-        self.irq_pending = rls || self.rda_active() || thre || temt;
+        self.irq_pending = rls || self.rda_active() || self.cti_active() || thre || temt;
     }
 
     fn reinitialiser_cadence(&mut self) {
@@ -493,6 +526,26 @@ mod tests {
         uart.tick(100_000, HORLOGE);
         assert_eq!(uart.rx_fifo.len(), UART_FIFO_DEPTH);
         assert_eq!(uart.read_reg(0x00), UART_FIFO_DEPTH as u32);
+    }
+
+    #[test]
+    fn une_ligne_courte_leve_l_interruption_de_delai() {
+        // Trigger level 8: a 7-byte command line stays below it, and only the
+        // character timeout tells the firmware it is there.
+        let mut uart = UartController::new();
+        uart.write_reg(0x08, 0x81);
+        uart.write_reg(0x04, 0x01);
+        uart.inject_rx_bytes(b"PKT 2\r\n");
+        uart.tick(100, HORLOGE);
+        assert_eq!(uart.rx_fifo.len(), 7);
+        assert!(!uart.irq_pending);
+        uart.tick(20_000, HORLOGE);
+        assert!(uart.irq_pending);
+        assert_eq!(uart.iir() & 0x0F, 0x0C);
+        for _ in 0..7 {
+            uart.read_reg(0x00);
+        }
+        assert!(!uart.irq_pending);
     }
 
     #[test]

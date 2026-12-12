@@ -28,6 +28,7 @@
 #else
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #define mkdir_p(p) mkdir(p, 0755)
 #endif
 
@@ -48,7 +49,7 @@
 #define AUDIO_FRAME  (AUDIO_RATE / FPS)
 
 /* Largest frame any backend produces. */
-#define MAX_W 192
+#define MAX_W 320 /* room for two linked Paradise / My Lab screens */
 #define MAX_H 160
 
 /* Classic layout: 32x16 LCD at 6x, icon rows above and below. */
@@ -114,6 +115,17 @@ static struct {
   int prev_dial_dir;
   int prev_dial_btn_l, prev_dial_btn_r;
   uint8_t prev_mask;
+
+  /* Paradise / My Lab link: a second console next to the first, prongs joined */
+  int link_opt;            /* option: look for a partner */
+  Paradise *pdz2;          /* the partner, NULL when not linked */
+  char save_path2[1024];
+  char link_name[128];
+  uint64_t saved_revision2;
+  unsigned revision_changed_frame2;
+  int focus;               /* which console the buttons drive: 0 left, 1 right */
+  int prev_select;
+  unsigned w1, h1, w2, h2; /* each console's screen */
 } g;
 
 /* ------------------------------------------------------------------------- */
@@ -274,6 +286,7 @@ static int joy(unsigned id)
 static struct retro_variable option_defs[] = {
   { "tama_keep_time", "Keep time running while closed; enabled|disabled" },
   { "tama_lcd_palette", "Classic LCD colours; Greenish|Grey|White|Inverted" },
+  { "tama_link", "Paradise / My Lab: link a second console (restart content); disabled|enabled" },
   { NULL, NULL },
 };
 
@@ -283,6 +296,10 @@ static void read_options(void)
   v.key = "tama_keep_time";
   v.value = NULL;
   g.keep_time = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value && !strcmp(v.value, "disabled"));
+
+  v.key = "tama_link";
+  v.value = NULL;
+  g.link_opt = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value && !strcmp(v.value, "enabled");
 
   v.key = "tama_lcd_palette";
   v.value = NULL;
@@ -560,9 +577,14 @@ static void cl_frame(void)
 /* Paradise / My Lab backend (Capybara)                                      */
 /* ------------------------------------------------------------------------- */
 
+static void key_cache_path_for(char *out, size_t n, uint32_t crc)
+{
+  snprintf(out, n, "%s/tamagotchi/keys/%08x.key", g.system_dir[0] ? g.system_dir : ".", (unsigned)crc);
+}
+
 static void key_cache_path(char *out, size_t n)
 {
-  snprintf(out, n, "%s/tamagotchi/keys/%08x.key", g.system_dir[0] ? g.system_dir : ".", (unsigned)g.dump_crc);
+  key_cache_path_for(out, n, g.dump_crc);
 }
 
 static int parse_key(const char *path, uint32_t *key)
@@ -580,6 +602,247 @@ static int parse_key(const char *path, uint32_t *key)
   *key = (uint32_t)strtoul(s, NULL, 16);
   return 1;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Paradise / My Lab link: a partner console, its prongs joined to ours      */
+/* ------------------------------------------------------------------------- */
+
+/* the consoles trade link bytes this many times a frame; each slice runs both
+   at once on two threads */
+#define LINK_SLICES 2
+#define LINK_GAP 6 /* pixels between the two screens */
+#define LINK_BAR 4 /* strip under the screens that marks which one has the buttons */
+
+static int is_rom_name(const char *n)
+{
+  const char *dot = strrchr(n, '.');
+  if (!dot) return 0;
+  return !strcmp(dot, ".bin") || !strcmp(dot, ".BIN") || !strcmp(dot, ".Bin") || !strcmp(dot, ".zip") || !strcmp(dot, ".ZIP");
+}
+
+/* First ROM (by name) in <system>/tamagotchi/link/ */
+static int find_partner(char *out, size_t n)
+{
+  char dir[1100], best[512];
+  best[0] = 0;
+  snprintf(dir, sizeof(dir), "%s/tamagotchi/link", g.system_dir[0] ? g.system_dir : ".");
+#ifdef _WIN32
+  {
+    WIN32_FIND_DATAA fd;
+    char pat[1200];
+    HANDLE h;
+    snprintf(pat, sizeof(pat), "%s\\*", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+      if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && is_rom_name(fd.cFileName) &&
+          (!best[0] || strcmp(fd.cFileName, best) < 0))
+        snprintf(best, sizeof(best), "%s", fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+  }
+#else
+  {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL)
+      if (e->d_name[0] != '.' && is_rom_name(e->d_name) && (!best[0] || strcmp(e->d_name, best) < 0))
+        snprintf(best, sizeof(best), "%s", e->d_name);
+    closedir(d);
+  }
+#endif
+  if (!best[0]) return 0;
+  snprintf(out, n, "%s/%s", dir, best);
+  return 1;
+}
+
+/* The device key for a dump: <file>.key, the cache, or a known key. */
+static int lookup_key(const uint8_t *data, size_t len, const char *file, uint32_t crc, uint32_t *key)
+{
+  char path[1200];
+  uint8_t *list = NULL;
+  size_t list_len = 0;
+  int have = 0;
+  snprintf(path, sizeof(path), "%s.key", file);
+  if (parse_key(path, key) && pdz_key_works(data, len, *key)) return 1;
+  key_cache_path_for(path, sizeof(path), crc);
+  if (parse_key(path, key) && pdz_key_works(data, len, *key)) return 1;
+  snprintf(path, sizeof(path), "%s/tamagotchi/keys/known.txt", g.system_dir[0] ? g.system_dir : ".");
+  if (read_file(path, &list, &list_len)) {
+    char *txt = (char *)realloc(list, list_len + 1), *line;
+    if (!txt) { free(list); return 0; }
+    txt[list_len] = 0;
+    for (line = strtok(txt, "\r\n"); line && !have; line = strtok(NULL, "\r\n")) {
+      *key = (uint32_t)strtoul(line, NULL, 16);
+      have = pdz_key_works(data, len, *key);
+    }
+    free(txt);
+  }
+  return have;
+}
+
+static int same_name_ci(const char *a, const char *b)
+{
+  for (; *a && *b; a++, b++) {
+    char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+    char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+    if (x != y) return 0;
+  }
+  return *a == *b;
+}
+
+static int link_start(void)
+{
+  char path[1100], name[512], *dot;
+  uint8_t *data = NULL, *save = NULL;
+  size_t len = 0, save_len = 0;
+  uint32_t key = 0, crc, sz;
+  int has_key = 0, same;
+  const char *dir = NULL;
+
+  if (!find_partner(path, sizeof(path))) {
+    osd("Link: put the partner's ROM in system/tamagotchi/link/", 360);
+    return 0;
+  }
+  if (!read_file(path, &data, &len)) return 0;
+  if (unzip_is_zip(data, len)) {
+    size_t ulen = 0;
+    uint8_t *u = unzip_largest(data, len, 8 * 1024, 32u << 20, &ulen);
+    free(data);
+    if (!u) return 0;
+    data = u;
+    len = ulen;
+  }
+  if (!pdz_probe(data, len)) {
+    free(data);
+    osd("Link: the partner ROM is not a Paradise or My Lab dump", 360);
+    return 0;
+  }
+  crc = crc32_buf(data, len < (1u << 20) ? len : (1u << 20));
+  if (pdz_needs_key(data, len)) {
+    has_key = lookup_key(data, len, path, crc, &key);
+    if (!has_key) {
+      free(data);
+      osd("Link: load the partner ROM on its own once first, to find its key", 420);
+      return 0;
+    }
+  }
+  g.pdz2 = pdz_create(data, len, key, has_key);
+  free(data);
+  if (!g.pdz2) return 0;
+
+  /* its own save; a second copy of the same ROM gets a separate one */
+  snprintf(name, sizeof(name), "%s", base_name(path));
+  dot = strrchr(name, '.');
+  if (dot) *dot = 0;
+  snprintf(g.link_name, sizeof(g.link_name), "%s", name);
+  if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir || !*dir)
+    dir = g.system_dir[0] ? g.system_dir : ".";
+  {
+    /* same dump as the main console (same name, or same size and contents start) */
+    char mine[512], *d2;
+    snprintf(mine, sizeof(mine), "%s", base_name(g.content_path));
+    d2 = strrchr(mine, '.');
+    if (d2) *d2 = 0;
+    same = same_name_ci(mine, name);
+  }
+  if (same)
+    snprintf(g.save_path2, sizeof(g.save_path2), "%s/%s.link.pdzsav", dir, name);
+  else
+    snprintf(g.save_path2, sizeof(g.save_path2), "%s/%s.pdzsav", dir, name);
+  if (read_file(g.save_path2, &save, &save_len)) {
+    if (pdz_restore(g.pdz2, save, save_len, g.keep_time ? (uint64_t)time(NULL) : 0))
+      logf_(RETRO_LOG_INFO, "restored link partner save (%s)", g.save_path2);
+    else
+      logf_(RETRO_LOG_WARN, "link partner save not usable (%s)", g.save_path2);
+    free(save);
+  }
+  {
+    char lower[512];
+    size_t i;
+    snprintf(lower, sizeof(lower), "%s", name);
+    for (i = 0; lower[i]; i++)
+      if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = (char)(lower[i] - 'A' + 'a');
+    pdz_set_jade_forest(g.pdz2, strstr(lower, "jade") || strstr(lower, "forest"));
+  }
+  pdz_clock(g.pdz2, (uint64_t)time(NULL));
+  g.saved_revision2 = pdz_flash_revision(g.pdz2);
+  g.revision_changed_frame2 = 0;
+  sz = pdz_frame_size(g.pdz2);
+  g.w2 = sz & 0xFFFF;
+  g.h2 = sz >> 16;
+  g.focus = 0;
+  {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "Linked with %s. Select switches which one the buttons control", name);
+    osd(msg, 420);
+  }
+  return 1;
+}
+
+static void link_write_save(void)
+{
+  size_t n;
+  uint8_t *buf;
+  uint64_t now = (uint64_t)time(NULL);
+  if (!g.pdz2) return;
+  n = pdz_save(g.pdz2, now, NULL, 0);
+  buf = (uint8_t *)malloc(n);
+  if (!buf) return;
+  pdz_save(g.pdz2, now, buf, n);
+  write_file(g.save_path2, buf, n);
+  free(buf);
+  g.saved_revision2 = pdz_flash_revision(g.pdz2);
+}
+
+/* carry what each console sent over to the other */
+static void link_trace(char dir, const uint8_t *b, size_t n)
+{
+  size_t i;
+  fprintf(stderr, "LINK %c %u:", dir, (unsigned)n);
+  for (i = 0; i < n && i < 48; i++)
+    fputc(b[i] >= 32 && b[i] < 127 ? b[i] : '.', stderr);
+  fputc('\n', stderr);
+}
+
+static void link_exchange(void)
+{
+  uint8_t buf[4096];
+  size_t n;
+  static int trace = -1;
+  if (trace < 0) trace = getenv("TAMA_LINK_TRACE") != NULL;
+  while ((n = pdz_link_take(g.pdz, buf, sizeof(buf))) > 0) {
+    if (trace) link_trace('>', buf, n);
+    pdz_link_give(g.pdz2, buf, n);
+  }
+  while ((n = pdz_link_take(g.pdz2, buf, sizeof(buf))) > 0) {
+    if (trace) link_trace('<', buf, n);
+    pdz_link_give(g.pdz, buf, n);
+  }
+}
+
+/* both screens side by side, a bar under the one the buttons drive */
+static void link_compose(void)
+{
+  static uint16_t a[MAX_W * MAX_H], b[MAX_W * MAX_H];
+  unsigned x, y, h = g.h - LINK_BAR, x2 = g.w1 + LINK_GAP;
+  uint16_t bg = rgb(0x20, 0x20, 0x28), on = rgb(0xFF, 0x8C, 0xD8), off = rgb(0x40, 0x40, 0x50);
+  pdz_frame(g.pdz, a, sizeof(a) / sizeof(a[0]));
+  pdz_frame(g.pdz2, b, sizeof(b) / sizeof(b[0]));
+  for (y = 0; y < g.h; y++)
+    for (x = 0; x < g.w; x++)
+      g.fb[y * g.w + x] = bg;
+  for (y = 0; y < g.h1 && y < h; y++)
+    memcpy(&g.fb[(y + (h - g.h1) / 2) * g.w], &a[y * g.w1], g.w1 * 2);
+  for (y = 0; y < g.h2 && y < h; y++)
+    memcpy(&g.fb[(y + (h - g.h2) / 2) * g.w + x2], &b[y * g.w2], g.w2 * 2);
+  for (y = h + 1; y < g.h; y++) {
+    for (x = 0; x < g.w1; x++) g.fb[y * g.w + x] = g.focus == 0 ? on : off;
+    for (x = 0; x < g.w2; x++) g.fb[y * g.w + x2 + x] = g.focus == 1 ? on : off;
+  }
+}
+
 
 static void pdz_start(uint32_t key, int has_key)
 {
@@ -615,6 +878,10 @@ static void pdz_start(uint32_t key, int has_key)
   g.phase_pdz = PDZ_RUNNING;
 
   sz = pdz_frame_size(g.pdz);
+  g.w1 = sz & 0xFFFF;
+  g.h1 = sz >> 16;
+  if (g.link_opt && link_start())
+    sz = (g.w1 + LINK_GAP + g.w2) | ((uint32_t)((g.h1 > g.h2 ? g.h1 : g.h2) + LINK_BAR) << 16);
   if ((sz & 0xFFFF) != g.w || (sz >> 16) != g.h) {
     struct retro_game_geometry geo;
     g.w = sz & 0xFFFF;
@@ -794,29 +1061,44 @@ static void pdz_frame_run(void)
     return;
   }
 
-  /* A, B, C like the toy (left, middle, right); X presses the dial. */
-  if (joy(RETRO_DEVICE_ID_JOYPAD_Y)) mask |= 1;
-  if (joy(RETRO_DEVICE_ID_JOYPAD_B)) mask |= 2;
-  if (joy(RETRO_DEVICE_ID_JOYPAD_A)) mask |= 4;
-  if (joy(RETRO_DEVICE_ID_JOYPAD_X) || joy(RETRO_DEVICE_ID_JOYPAD_START)) mask |= 8;
-  pdz_buttons(g.pdz, mask);
-
-  /* Dial: L/R shoulder or d-pad left/right, one detent per press, repeats when held. */
-  dir = 0;
-  if (joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT) || joy(RETRO_DEVICE_ID_JOYPAD_UP))
-    dir = -1;
-  if (joy(RETRO_DEVICE_ID_JOYPAD_R) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN))
-    dir = dir ? 0 : 1;
-  if (dir != g.prev_dial_dir) {
-    g.dial_hold = 0;
-    if (dir)
-      pdz_dial(g.pdz, dir);
-  } else if (dir && ++g.dial_hold > 24 && g.dial_hold % 8 == 0) {
-    pdz_dial(g.pdz, dir);
+  /* Select switches which linked console the buttons drive */
+  {
+    int sel = joy(RETRO_DEVICE_ID_JOYPAD_SELECT);
+    if (g.pdz2 && sel && !g.prev_select) {
+      g.focus ^= 1;
+      g.dial_hold = 0;
+      pdz_buttons(g.focus ? g.pdz : g.pdz2, 0);
+    }
+    g.prev_select = sel;
   }
-  g.prev_dial_dir = dir;
+  {
+    Paradise *in = g.pdz2 && g.focus ? g.pdz2 : g.pdz;
+    /* A, B, C like the toy (left, middle, right); X presses the dial. */
+    if (joy(RETRO_DEVICE_ID_JOYPAD_Y)) mask |= 1;
+    if (joy(RETRO_DEVICE_ID_JOYPAD_B)) mask |= 2;
+    if (joy(RETRO_DEVICE_ID_JOYPAD_A)) mask |= 4;
+    if (joy(RETRO_DEVICE_ID_JOYPAD_X) || joy(RETRO_DEVICE_ID_JOYPAD_START)) mask |= 8;
+    pdz_buttons(in, mask);
+
+    /* Dial: L/R shoulder or d-pad left/right, one detent per press, repeats when held. */
+    dir = 0;
+    if (joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT) || joy(RETRO_DEVICE_ID_JOYPAD_UP))
+      dir = -1;
+    if (joy(RETRO_DEVICE_ID_JOYPAD_R) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN))
+      dir = dir ? 0 : 1;
+    if (dir != g.prev_dial_dir) {
+      g.dial_hold = 0;
+      if (dir)
+        pdz_dial(in, dir);
+    } else if (dir && ++g.dial_hold > 24 && g.dial_hold % 8 == 0) {
+      pdz_dial(in, dir);
+    }
+    g.prev_dial_dir = dir;
+  }
 
   pdz_clock(g.pdz, (uint64_t)time(NULL));
+  if (g.pdz2)
+    pdz_clock(g.pdz2, (uint64_t)time(NULL));
   {
     /* Wall clock for the Pix RTC chip, in local time. */
     time_t now = time(NULL);
@@ -832,13 +1114,46 @@ static void pdz_frame_run(void)
     ut.tm_isdst = 0;
     pdz_set_wall(g.pdz, (int64_t)now, (int32_t)difftime(mktime(&lt), mktime(&ut)));
   }
-  pdz_run(g.pdz, 1000000 / FPS);
-  pdz_frame(g.pdz, g.fb, sizeof(g.fb) / sizeof(g.fb[0]));
-  {
-    int16_t mono[AUDIO_FRAME];
-    size_t i, n = pdz_audio(g.pdz, mono, AUDIO_FRAME);
-    for (i = 0; i < n; i++)
-      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  if (!g.pdz2) {
+    pdz_run(g.pdz, 1000000 / FPS);
+    pdz_frame(g.pdz, g.fb, sizeof(g.fb) / sizeof(g.fb[0]));
+    {
+      int16_t mono[AUDIO_FRAME];
+      size_t i, n = pdz_audio(g.pdz, mono, AUDIO_FRAME);
+      for (i = 0; i < n; i++)
+        g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+    }
+  } else {
+    /* linked: run both in short slices, passing the prongs' bytes between them */
+    int k;
+    for (k = 0; k < LINK_SLICES; k++) {
+      pdz_run_pair(g.pdz, g.pdz2, 1000000 / FPS / LINK_SLICES);
+      link_exchange();
+    }
+    link_compose();
+    {
+      int16_t m1[AUDIO_FRAME], m2[AUDIO_FRAME];
+      size_t i, n1, n2;
+      memset(m1, 0, sizeof(m1));
+      memset(m2, 0, sizeof(m2));
+      n1 = pdz_audio(g.pdz, m1, AUDIO_FRAME);
+      n2 = pdz_audio(g.pdz2, m2, AUDIO_FRAME);
+      (void)n1; (void)n2;
+      for (i = 0; i < AUDIO_FRAME; i++) {
+        /* left console on the left channel, the partner on the right, a little of each in both */
+        int l = m1[i] + m2[i] / 3, r = m2[i] + m1[i] / 3;
+        g.audio[2 * i] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        g.audio[2 * i + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+      }
+    }
+    if (pdz_flash_revision(g.pdz2) != g.saved_revision2) {
+      if (!g.revision_changed_frame2)
+        g.revision_changed_frame2 = g.frames;
+      else if (g.frames - g.revision_changed_frame2 > 2 * FPS) {
+        link_write_save();
+        g.revision_changed_frame2 = 0;
+      }
+    }
   }
 
   /* The game writes its save to flash; mirror it to disk shortly after. */
@@ -1488,8 +1803,13 @@ void retro_unload_game(void)
       pdz_write_save();
       pdz_destroy(g.pdz);
     }
+    if (g.pdz2) {
+      link_write_save();
+      pdz_destroy(g.pdz2);
+    }
     free(g.dump);
   }
+  g.pdz2 = NULL;
   g.search = NULL;
   g.pdz = NULL;
   g.dump = NULL;
@@ -1541,8 +1861,11 @@ void retro_reset(void)
     sm_reset();
     sm_set_wall((int64_t)local_now());
   }
-  else if (g.be == BE_PARADISE && g.pdz)
+  else if (g.be == BE_PARADISE && g.pdz) {
     pdz_reset(g.pdz);
+    if (g.pdz2)
+      pdz_reset(g.pdz2);
+  }
 }
 
 unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }

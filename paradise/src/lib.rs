@@ -626,11 +626,61 @@ pub unsafe extern "C" fn pdz_is_my_lab(m: *const Paradise) -> i32 {
     m.as_ref().map_or(0, |m| m.my_lab as i32)
 }
 
+/// Link port (the prongs): takes up to `capacity` bytes the console has
+/// finished sending; returns how many were written to `out`.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_link_take(m: *mut Paradise, out: *mut u8, capacity: usize) -> usize {
+    let Some(m) = m.as_mut() else { return 0 };
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    let mut bytes = m.periph.uart.drain_hote();
+    let n = bytes.len().min(capacity);
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+    if n < bytes.len() {
+        let rest = bytes.split_off(n);
+        m.periph.uart.remettre_sortie(&rest);
+    }
+    n
+}
+
+/// Link port (the prongs): bytes arriving from the other console.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_link_give(m: *mut Paradise, data: *const u8, len: usize) {
+    let Some(m) = m.as_mut() else { return };
+    if data.is_null() || len == 0 {
+        return;
+    }
+    m.periph.uart.inject_rx_bytes(core::slice::from_raw_parts(data, len));
+}
+
 /// Runs for `micros` microseconds of console time.
 #[no_mangle]
 pub unsafe extern "C" fn pdz_run(m: *mut Paradise, micros: u32) {
     let Some(m) = m.as_mut() else { return };
     m.run(micros as u64 * (CYCLES_PAR_SECONDE / 1_000_000));
+}
+
+struct PairPtr(*mut Paradise);
+unsafe impl Send for PairPtr {}
+
+/// Runs two linked consoles for the same time, side by side on two threads.
+/// They share nothing; the caller passes the link bytes between calls.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_run_pair(a: *mut Paradise, b: *mut Paradise, micros: u32) {
+    if a.is_null() || b.is_null() || a == b {
+        pdz_run(a, micros);
+        pdz_run(b, micros);
+        return;
+    }
+    let other = PairPtr(b);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let other = other;
+            pdz_run(other.0, micros);
+        });
+        pdz_run(a, micros);
+    });
 }
 
 /// Buttons: bit 0 A (left), 1 B (middle), 2 C (right), 3 dial press.

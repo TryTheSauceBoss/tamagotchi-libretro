@@ -29,7 +29,12 @@ static bool env(unsigned cmd, void *data)
   case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: *(const char **)data = savedir; return true;
   case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return true;
   case RETRO_ENVIRONMENT_SET_MESSAGE: fprintf(stderr, "OSD: %s\n", ((struct retro_message *)data)->msg); return true;
-  case RETRO_ENVIRONMENT_GET_VARIABLE: return false;
+  case RETRO_ENVIRONMENT_GET_VARIABLE: {
+    /* core options from the environment: tama_link=enabled ... */
+    struct retro_variable *v = (struct retro_variable *)data;
+    v->value = getenv(v->key);
+    return v->value != NULL;
+  }
   case RETRO_ENVIRONMENT_SET_GEOMETRY: return true;
   default: return false;
   }
@@ -66,6 +71,11 @@ static int button_id(const char *s)
   if (!strcmp(s, "X")) return RETRO_DEVICE_ID_JOYPAD_X;
   if (!strcmp(s, "L")) return RETRO_DEVICE_ID_JOYPAD_L;
   if (!strcmp(s, "R")) return RETRO_DEVICE_ID_JOYPAD_R;
+  if (!strcmp(s, "SEL")) return RETRO_DEVICE_ID_JOYPAD_SELECT;
+  if (!strcmp(s, "U")) return RETRO_DEVICE_ID_JOYPAD_UP;
+  if (!strcmp(s, "D")) return RETRO_DEVICE_ID_JOYPAD_DOWN;
+  if (!strcmp(s, "LEFT")) return RETRO_DEVICE_ID_JOYPAD_LEFT;
+  if (!strcmp(s, "RIGHT")) return RETRO_DEVICE_ID_JOYPAD_RIGHT;
   return RETRO_DEVICE_ID_JOYPAD_START;
 }
 
@@ -77,8 +87,8 @@ int main(int argc, char **argv)
   void *buf;
   struct retro_game_info gi;
   unsigned secs = (unsigned)atoi(argv[4]), every = argc > 6 ? (unsigned)atoi(argv[6]) : 1, frame;
-  int ev_sec[64], ev_btn[64], nev = 0, i;
-  char script[1024];
+  int ev_sec[512], ev_btn[512], nev = 0, i;
+  static char script[8192];
 #define S(name) typeof(&name) p_##name = dlsym(h, #name)
   S(retro_set_environment); S(retro_set_video_refresh); S(retro_set_audio_sample_batch);
   S(retro_set_input_poll); S(retro_set_input_state); S(retro_init); S(retro_load_game);
@@ -87,7 +97,7 @@ int main(int argc, char **argv)
   if (argc > 5 && argv[5][0]) {
     char *tok;
     snprintf(script, sizeof(script), "%s", argv[5]);
-    for (tok = strtok(script, ","); tok && nev < 64; tok = strtok(NULL, ",")) {
+    for (tok = strtok(script, ","); tok && nev < 512; tok = strtok(NULL, ",")) {
       char b[8];
       if (sscanf(tok, "%d:%7s", &ev_sec[nev], b) == 2) ev_btn[nev++] = button_id(b);
     }

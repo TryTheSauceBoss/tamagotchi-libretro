@@ -18,6 +18,8 @@ Paradise *pdz_create(const uint8_t *data, size_t len, uint32_t key, int32_t has_
 void pdz_destroy(Paradise *m);
 int32_t pdz_is_my_lab(const Paradise *m);
 void pdz_run(Paradise *m, uint32_t micros);
+/* two linked consoles at once, on two threads */
+void pdz_run_pair(Paradise *a, Paradise *b, uint32_t micros);
 void pdz_buttons(Paradise *m, uint8_t mask);
 void pdz_dial(Paradise *m, int32_t delta);
 uint32_t pdz_frame_size(const Paradise *m);
@@ -32,5 +34,8 @@ void pdz_set_jade_forest(Paradise *m, int32_t jade);
 size_t pdz_audio(Paradise *m, int16_t *out, size_t max);
 void pdz_set_wall(Paradise *m, int64_t unix_time, int32_t utc_offset);
 int32_t pdz_is_pix(const Paradise *m);
+/* link port (the prongs): bytes sent by this console / bytes arriving at it */
+size_t pdz_link_take(Paradise *m, uint8_t *out, size_t capacity);
+void pdz_link_give(Paradise *m, const uint8_t *data, size_t len);
 
 #endif
