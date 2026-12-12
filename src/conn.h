@@ -28,4 +28,6 @@ size_t cn_state_size(void);
 void cn_state_save(uint8_t *out);
 int cn_state_load(const uint8_t *in, size_t len);
 
+void cn_test_poke(uint16_t addr, uint8_t v);
+
 #endif

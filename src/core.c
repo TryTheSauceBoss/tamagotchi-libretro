@@ -1736,6 +1736,12 @@ RETRO_API int retro_tama_test_dump(int which, const char *path)
   return pdz_debug_dump_flash(which ? g.pdz2 : g.pdz, path);
 }
 
+RETRO_API void retro_tama_test_cnpoke(unsigned addr, unsigned v);
+RETRO_API void retro_tama_test_cnpoke(unsigned addr, unsigned v)
+{
+  cn_test_poke((uint16_t)addr, (uint8_t)v);
+}
+
 RETRO_API void retro_tama_test_give(const uint8_t *data, size_t len);
 RETRO_API void retro_tama_test_give(const uint8_t *data, size_t len)
 {

@@ -223,6 +223,7 @@ static void io_note(char rw, uint16_t a, uint8_t v)
     io_log = getenv("CN_IOLOG") != NULL;
   if (!io_log)
     return;
+  if (!getenv("CN_IOLOG") || getenv("CN_IOLOG")[0] != '2')
   switch (a) {
   case 0x00: case 0x01: case 0x02: case 0x08: case 0x09: case 0x2D:
   case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x3E: case 0x3F:
@@ -241,8 +242,11 @@ static uint8_t bus_read(void *u, uint16_t a)
     io_note('r', a, v);
     return v;
   }
-  if (a < 0x4000)
+  if (a < 0x4000) {
+    if (a >= 0x0800 && (a < 0x3E00 || a >= 0x3F00) && io_log > 0 && getenv("CN_HILOG"))
+      fprintf(stderr, "HI r %04X=%02X pc=%04X\n", a, s.ram[a], s.cpu.pc);
     return s.ram[a];
+  }
   if (a < 0x8000)
     return rom[(s.bank % pages) * PAGE + a];
   if (a < 0xC000)
@@ -283,6 +287,8 @@ static void bus_write(void *u, uint16_t a, uint8_t v)
     return;
   }
   if (a < 0x4000)
+    if (a >= 0x0800 && (a < 0x3E00 || a >= 0x3F00) && io_log > 0 && getenv("CN_HILOG"))
+      fprintf(stderr, "HI w %04X=%02X pc=%04X\n", a, v, s.cpu.pc);
     s.ram[a] = v;
 }
 
@@ -436,9 +442,25 @@ void cn_run(uint64_t cycles)
         unsigned i;
         fprintf(stderr, "@%04X b%u A=%02X X=%02X Y=%02X S=%02X zp40:", s.cpu.pc, s.bank, s.cpu.a, s.cpu.x, s.cpu.y, s.cpu.s);
         for (i = 0x40; i < 0x60; i++) fprintf(stderr, " %02X", s.ram[i]);
+        fprintf(stderr, " 70=%02X 71=%02X 6A=%02X 67=%02X 76=%02X 4F8=%02X 4F9=%02X 4FE=%02X 4FF=%02X", s.ram[0x70], s.ram[0x71], s.ram[0x6A], s.ram[0x67], s.ram[0x76], s.ram[0x4F8], s.ram[0x4F9], s.ram[0x4FE], s.ram[0x4FF]);
         fprintf(stderr, " stack:");
         for (i = s.cpu.s + 1u; i < 0x100 && i < s.cpu.s + 13u; i++) fprintf(stderr, " %02X", s.ram[0x100 + i]);
         fprintf(stderr, "\n");
+      }
+      {
+        /* CN_TRACE=t0,t1: every instruction (bank:pc A X Y) in that window */
+        static int tr = -1;
+        static double t0, t1;
+        static uint64_t tbase = (uint64_t)-1;
+        if (tr < 0)
+          tr = getenv("CN_TRACE") && sscanf(getenv("CN_TRACE"), "%lf,%lf", &t0, &t1) == 2;
+        if (tr) {
+          double tt;
+          if (tbase == (uint64_t)-1) tbase = s.now;
+          tt = (double)(s.now - tbase) / CN_FCPU;
+          if (tt >= t0 && tt < t1)
+            fprintf(stderr, "T %X:%04X A=%02X X=%02X Y=%02X\n", s.cpu.pc >= 0x4000 && s.cpu.pc < 0xC000 ? (s.bank & 15) : 16, s.cpu.pc, s.cpu.a, s.cpu.x, s.cpu.y);
+        }
       }
       if (cov_on) {
         static uint64_t cov_base = (uint64_t)-1;
@@ -526,6 +548,13 @@ int cn_state_load(const uint8_t *in, size_t len)
   s.cpu.write = bus_write;
   s.cpu.user = NULL;
   return 1;
+}
+
+/* test hook: poke the Connection's RAM (test/drive.c "cnpoke") */
+void cn_test_poke(uint16_t addr, uint8_t v)
+{
+  if (addr < 0x4000)
+    s.ram[addr] = v;
 }
 
 #ifdef CN_DEBUG

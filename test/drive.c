@@ -5,6 +5,7 @@
  *   give TEXT        bytes for the main console's link line (\r \n \xHH escapes)
  *   take             print what the main console sent on its link line
  *   env NAME VALUE   set (or with -, unset) an environment variable
+ *   cnpoke ADDR VAL  write a byte of the Connection's RAM (hex)
  *   mark TEXT        print a marker line on stderr
  *   shift N          move the Paradise wall clock forward N seconds
  *   snap N / load N  keep / restore an in-memory snapshot (Paradise models)
@@ -119,6 +120,13 @@ int main(int argc, char **argv)
       char f[256] = "";
       sscanf(line, "%*s %*s %255s", f);
       if (!dump || !dump(atoi(b), f)) fprintf(stderr, "dump failed\n");
+    }
+    else if (!strcmp(a, "cnpoke")) {
+      /* cnpoke ADDR VALUE (hex): Connection RAM */
+      void (*poke)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym(h, "retro_tama_test_cnpoke");
+      unsigned ad = 0, vv = 0;
+      sscanf(line, "%*s %x %x", &ad, &vv);
+      if (poke) poke(ad, vv);
     }
     else if (!strcmp(a, "mark")) fprintf(stderr, "MARK %s\n", b);
     else if (!strcmp(a, "quit")) break;
