@@ -214,18 +214,32 @@ static uint8_t port9_read(void)
   return (uint8_t)((v & ~3) | sda << 1 | scl);
 }
 
+static int io_log = -1;
+
+static void io_note(char rw, uint16_t a, uint8_t v)
+{
+  static unsigned recheck;
+  if (io_log < 0 || (++recheck & 0xFF) == 0)
+    io_log = getenv("CN_IOLOG") != NULL;
+  if (!io_log)
+    return;
+  switch (a) {
+  case 0x00: case 0x01: case 0x02: case 0x08: case 0x09: case 0x2D:
+  case 0x0F: case 0x10: case 0x11: case 0x12: case 0x13: case 0x3E: case 0x3F:
+    return;
+  }
+  fprintf(stderr, "IO %c %02X=%02X pc=%04X t=%.4f\n", rw, a, v, s.cpu.pc, (double)s.now / CN_FCPU);
+}
+
+static uint8_t bus_read_io(uint16_t a);
+
 static uint8_t bus_read(void *u, uint16_t a)
 {
   (void)u;
   if (a < 0x40) {
-    switch (a) {
-    case 0x01: return s.ist;
-    case 0x08: return (uint8_t)((s.io[8] & ~7) | (s.keys & 7));
-    case 0x09: return port9_read();
-    case 0x3E: return rev8(s.io[0x3E]);
-    case 0x3F: return (uint8_t)(s.io[0x3F] << 4 | s.io[0x3F] >> 4);
-    default: return s.io[a];
-    }
+    uint8_t v = bus_read_io(a);
+    io_note('r', a, v);
+    return v;
   }
   if (a < 0x4000)
     return s.ram[a];
@@ -236,10 +250,25 @@ static uint8_t bus_read(void *u, uint16_t a)
   return rom[0x4000 + (a - 0xC000)];
 }
 
+static uint8_t bus_read_io(uint16_t a)
+{
+  {
+    switch (a) {
+    case 0x01: return s.ist;
+    case 0x08: return (uint8_t)((s.io[8] & ~7) | (s.keys & 7));
+    case 0x09: return port9_read();
+    case 0x3E: return rev8(s.io[0x3E]);
+    case 0x3F: return (uint8_t)(s.io[0x3F] << 4 | s.io[0x3F] >> 4);
+    default: return s.io[a];
+    }
+  }
+}
+
 static void bus_write(void *u, uint16_t a, uint8_t v)
 {
   (void)u;
   if (a < 0x40) {
+    io_note('w', a, v);
     switch (a) {
     case 0x01: s.ien = v; return;
     case 0x02: s.ist &= (uint8_t)~v; return;
