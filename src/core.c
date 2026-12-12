@@ -99,6 +99,8 @@ static struct {
   /* tama-go */
   uint64_t tg_catchup; /* system ticks owed for time spent closed */
   uint64_t cn_catchup; /* Connection CPU cycles owed */
+  uint64_t cn_catchup2; /* the same for the infrared partner */
+  int cn_linked;        /* a second Connection is running beside the first */
   double cn_phase;
 
   /* paradise */
@@ -286,7 +288,7 @@ static int joy(unsigned id)
 static struct retro_variable option_defs[] = {
   { "tama_keep_time", "Keep time running while closed; enabled|disabled" },
   { "tama_lcd_palette", "Classic LCD colours; Greenish|Grey|White|Inverted" },
-  { "tama_link", "Paradise / My Lab: link a second console (restart content); disabled|enabled" },
+  { "tama_link", "Link a second console (Paradise / My Lab prongs, Connection infrared; restart content); disabled|enabled" },
   { NULL, NULL },
 };
 
@@ -620,8 +622,27 @@ static int is_rom_name(const char *n)
   return !strcmp(dot, ".bin") || !strcmp(dot, ".BIN") || !strcmp(dot, ".Bin") || !strcmp(dot, ".zip") || !strcmp(dot, ".ZIP");
 }
 
+static long file_size_of(const char *path)
+{
+  FILE *f = fopen(path, "rb");
+  long n;
+  if (!f) return -1;
+  fseek(f, 0, SEEK_END);
+  n = ftell(f);
+  fclose(f);
+  return n;
+}
+
+static int find_partner_sized(char *out, size_t n, long want);
+
 /* First ROM (by name) in <system>/tamagotchi/link/ */
 static int find_partner(char *out, size_t n)
+{
+  return find_partner_sized(out, n, 0);
+}
+
+/* First ROM (by name) in <system>/tamagotchi/link/, of size `want` if nonzero */
+static int find_partner_sized(char *out, size_t n, long want)
 {
   char dir[1100], best[512];
   best[0] = 0;
@@ -636,8 +657,12 @@ static int find_partner(char *out, size_t n)
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
       if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && is_rom_name(fd.cFileName) &&
-          (!best[0] || strcmp(fd.cFileName, best) < 0))
-        snprintf(best, sizeof(best), "%s", fd.cFileName);
+          (!best[0] || strcmp(fd.cFileName, best) < 0)) {
+        char full[1400];
+        snprintf(full, sizeof(full), "%s/%s", dir, fd.cFileName);
+        if (!want || file_size_of(full) == want)
+          snprintf(best, sizeof(best), "%s", fd.cFileName);
+      }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
   }
@@ -647,8 +672,12 @@ static int find_partner(char *out, size_t n)
     struct dirent *e;
     if (!d) return 0;
     while ((e = readdir(d)) != NULL)
-      if (e->d_name[0] != '.' && is_rom_name(e->d_name) && (!best[0] || strcmp(e->d_name, best) < 0))
-        snprintf(best, sizeof(best), "%s", e->d_name);
+      if (e->d_name[0] != '.' && is_rom_name(e->d_name) && (!best[0] || strcmp(e->d_name, best) < 0)) {
+        char full[1400];
+        snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+        if (!want || file_size_of(full) == want)
+          snprintf(best, sizeof(best), "%s", e->d_name);
+      }
     closedir(d);
   }
 #endif
@@ -1312,38 +1341,94 @@ static void tgo_frame(void)
 #define CN_SCALE 4
 #define CN_PAD 8
 
-static void cn_write_save(void)
+static void cn_write_save_slot(int which, const char *path)
 {
   size_t n = cn_state_size();
   uint8_t *buf = (uint8_t *)malloc(16 + n);
   uint64_t now = (uint64_t)time(NULL);
   if (!buf)
     return;
+  cn_select(which);
   memcpy(buf, CN_MAGIC_FILE, 8);
   memcpy(buf + 8, &now, 8);
   cn_state_save(buf + 16);
-  write_file(g.save_path, buf, 16 + n);
+  cn_select(0);
+  write_file(path, buf, 16 + n);
   free(buf);
 }
 
-static void cn_read_save(void)
+static void cn_write_save(void)
+{
+  cn_write_save_slot(0, g.save_path);
+  if (g.cn_linked)
+    cn_write_save_slot(1, g.save_path2);
+}
+
+static void cn_read_save_slot(int which, const char *path, uint64_t *catchup)
 {
   uint8_t *buf = NULL;
   size_t len = 0;
   uint64_t saved, now = (uint64_t)time(NULL);
-  if (!read_file(g.save_path, &buf, &len))
+  if (!read_file(path, &buf, &len))
     return;
+  cn_select(which);
   if (len >= 16 && !memcmp(buf, CN_MAGIC_FILE, 8) && cn_state_load(buf + 16, len - 16)) {
     memcpy(&saved, buf + 8, 8);
     if (g.keep_time && now > saved) {
       uint64_t away = now - saved;
       if (away > 7 * 24 * 3600)
         away = 7 * 24 * 3600;
-      g.cn_catchup = away * (uint64_t)CN_FCPU;
+      *catchup = away * (uint64_t)CN_FCPU;
     }
-    logf_(RETRO_LOG_INFO, "restored Connection save (%s)", g.save_path);
+    logf_(RETRO_LOG_INFO, "restored Connection save (%s)", path);
   }
+  cn_select(0);
   free(buf);
+}
+
+static void cn_read_save(void)
+{
+  cn_read_save_slot(0, g.save_path, &g.cn_catchup);
+}
+
+/* Infrared link: a second Connection from system/tamagotchi/link/ */
+static void cn_link_begin(void)
+{
+  char path[1100], name[512], mine[512], *dot;
+  const char *dir = NULL;
+  uint8_t *data = NULL;
+  size_t len = 0;
+  if (!find_partner_sized(path, sizeof(path), 512 * 1024)) {
+    osd("Link: put the partner's Connection ROM in system/tamagotchi/link/", 360);
+    return;
+  }
+  if (!read_file(path, &data, &len)) return;
+  if (!cn_partner_init(data, len)) {
+    free(data);
+    osd("Link: the partner ROM is not a Connection dump", 360);
+    return;
+  }
+  free(data);
+  snprintf(name, sizeof(name), "%s", base_name(path));
+  dot = strrchr(name, '.');
+  if (dot) *dot = 0;
+  snprintf(mine, sizeof(mine), "%s", base_name(g.content_path));
+  dot = strrchr(mine, '.');
+  if (dot) *dot = 0;
+  if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir || !*dir)
+    dir = g.system_dir[0] ? g.system_dir : ".";
+  snprintf(g.save_path2, sizeof(g.save_path2), same_name_ci(mine, name) ? "%s/%s.link.cnv" : "%s/%s.cnv", dir, name);
+  g.cn_catchup2 = 0;
+  cn_read_save_slot(1, g.save_path2, &g.cn_catchup2);
+  snprintf(g.link_name, sizeof(g.link_name), "%s", name);
+  g.cn_linked = 1;
+  g.focus = 0;
+  cn_link_start();
+  {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "Linked with %s by infrared. Select switches which one the buttons control", name);
+    osd(msg, 420);
+  }
 }
 
 static int cn_load(const uint8_t *data, size_t len)
@@ -1356,27 +1441,82 @@ static int cn_load(const uint8_t *data, size_t len)
   g.h = CN_LCD_H * CN_SCALE + 2 * CN_PAD;
   make_save_path("cnv");
   cn_read_save();
+  g.cn_linked = 0;
+  if (g.link_opt) {
+    cn_link_begin();
+    if (g.cn_linked)
+      g.w = 2 * CN_LCD_W * CN_SCALE + 3 * CN_PAD;
+  }
   return 1;
+}
+
+static void cn_draw(int which, unsigned ox)
+{
+  uint8_t pix[CN_LCD_H][CN_LCD_W];
+  unsigned x, y, sx, sy;
+  cn_select(which);
+  cn_lcd(pix);
+  cn_select(0);
+  for (y = 0; y < CN_LCD_H; y++)
+    for (x = 0; x < CN_LCD_W; x++)
+      for (sy = 0; sy < CN_SCALE - 1; sy++)
+        for (sx = 0; sx < CN_SCALE - 1; sx++)
+          g.fb[(CN_PAD + y * CN_SCALE + sy) * g.w + ox + x * CN_SCALE + sx] =
+              pix[y][x] ? g.lcd_on : g.lcd_off;
 }
 
 static void cn_frame(void)
 {
-  uint8_t pix[CN_LCD_H][CN_LCD_W];
-  unsigned x, y, sx, sy, i, mask = 0;
+  unsigned i, mask = 0;
   double hz;
+  int tone = 0;
 
   if (joy(RETRO_DEVICE_ID_JOYPAD_Y) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) mask |= 1;
   if (joy(RETRO_DEVICE_ID_JOYPAD_B) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) mask |= 2;
   if (joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) mask |= 4;
-
-  if (g.cn_catchup) {
-    cn_set_buttons(0);
-    g.cn_catchup -= cn_run_budget(g.cn_catchup, 12);
+  if (g.cn_linked) {
+    int sel = joy(RETRO_DEVICE_ID_JOYPAD_SELECT);
+    if (sel && !g.prev_select)
+      g.focus ^= 1;
+    g.prev_select = sel;
   }
-  cn_set_buttons(mask);
-  cn_run(CN_FCPU / FPS);
 
-  if (cn_tone(&hz) && !g.cn_catchup) {
+  if (g.cn_catchup || g.cn_catchup2) {
+    /* time away runs unlinked, each console on its own */
+    if (g.cn_catchup) {
+      cn_set_buttons(0);
+      g.cn_catchup -= cn_run_budget(g.cn_catchup, 12);
+    }
+    if (g.cn_catchup2) {
+      cn_select(1);
+      cn_set_buttons(0);
+      g.cn_catchup2 -= cn_run_budget(g.cn_catchup2, 12);
+      cn_select(0);
+    }
+    if (g.cn_linked && !g.cn_catchup && !g.cn_catchup2)
+      cn_link_start();
+  }
+  if (!g.cn_linked) {
+    cn_set_buttons(mask);
+    cn_run(CN_FCPU / FPS);
+  } else if (!g.cn_catchup && !g.cn_catchup2) {
+    cn_select(0);
+    cn_set_buttons(g.focus == 0 ? mask : 0);
+    cn_select(1);
+    cn_set_buttons(g.focus == 1 ? mask : 0);
+    cn_select(0);
+    cn_run_pair(CN_FCPU / FPS);
+  }
+
+  /* sound: the console with the buttons, or the other if only it beeps */
+  cn_select(g.cn_linked ? g.focus : 0);
+  tone = cn_tone(&hz);
+  if (!tone && g.cn_linked) {
+    cn_select(g.focus ^ 1);
+    tone = cn_tone(&hz);
+  }
+  cn_select(0);
+  if (tone && !g.cn_catchup && !g.cn_catchup2) {
     for (i = 0; i < AUDIO_FRAME; i++) {
       int16_t v;
       g.cn_phase += hz / AUDIO_RATE;
@@ -1387,17 +1527,21 @@ static void cn_frame(void)
     }
   }
 
-  cn_lcd(pix);
   fill(g.lcd_bg);
-  for (y = 0; y < CN_LCD_H; y++)
-    for (x = 0; x < CN_LCD_W; x++)
-      for (sy = 0; sy < CN_SCALE - 1; sy++)
-        for (sx = 0; sx < CN_SCALE - 1; sx++)
-          g.fb[(CN_PAD + y * CN_SCALE + sy) * g.w + CN_PAD + x * CN_SCALE + sx] =
-              pix[y][x] ? g.lcd_on : g.lcd_off;
-  if (g.cn_catchup) {
+  cn_draw(0, CN_PAD);
+  if (g.cn_linked) {
+    unsigned x, y, x2 = CN_PAD * 2 + CN_LCD_W * CN_SCALE;
+    uint16_t on = rgb(0xFF, 0x8C, 0xD8);
+    cn_draw(1, x2);
+    /* a bar under the screen the buttons drive */
+    for (y = g.h - CN_PAD + 2; y < g.h - CN_PAD + 5 && y < g.h; y++)
+      for (x = 0; x < CN_LCD_W * CN_SCALE; x++)
+        g.fb[y * g.w + (g.focus ? x2 : CN_PAD) + x] = on;
+  }
+  if (g.cn_catchup || g.cn_catchup2) {
     char line[32];
-    snprintf(line, sizeof(line), "CATCHING UP %luH", (unsigned long)(g.cn_catchup / CN_FCPU / 3600));
+    uint64_t c = g.cn_catchup > g.cn_catchup2 ? g.cn_catchup : g.cn_catchup2;
+    snprintf(line, sizeof(line), "CATCHING UP %luH", (unsigned long)(c / CN_FCPU / 3600));
     text_center(1, line, g.lcd_on, 1);
   }
   if (g.frames - g.last_save_frame >= 60 * FPS) {
@@ -1727,7 +1871,12 @@ RETRO_API int retro_tama_test_dump(int which, const char *path)
     sscanf(at + 1, "%lx+%lx", &addr, &len);
     buf = (uint8_t *)malloc(len ? len : 1);
     if (!buf) return 0;
-    pdz_debug_read(which ? g.pdz2 : g.pdz, (uint32_t)addr, buf, len);
+    if (g.pdz)
+      pdz_debug_read(which ? g.pdz2 : g.pdz, (uint32_t)addr, buf, len);
+    else {
+      unsigned long i;
+      for (i = 0; i < len; i++) buf[i] = cn_test_peek((uint16_t)(addr + i));
+    }
     f = fopen(file, "wb");
     if (f) { fwrite(buf, 1, len, f); fclose(f); }
     free(buf);
@@ -1870,6 +2019,7 @@ void retro_unload_game(void)
   } else if (g.be == BE_CONN) {
     cn_write_save();
     cn_deinit();
+    g.cn_linked = 0;
   } else if (g.be == BE_COLOUR) {
     co_write_save();
     co_deinit();

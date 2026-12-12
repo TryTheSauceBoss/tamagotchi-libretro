@@ -48,7 +48,9 @@ RetroArch/
     ├── <rom name>.smsav                    (Smart: the flash sectors the game rewrote + clock)
     ├── <rom name>.pdzsav                   (Paradise / My Lab)
     ├── <partner rom>.pdzsav                (the linked console's own save)
-    └── <rom name>.link.pdzsav              (the linked console, when both are the same ROM)
+    ├── <rom name>.link.pdzsav              (the linked console, when both are the same ROM)
+    ├── <partner rom>.cnv                   (a linked Connection's own save)
+    └── <rom name>.link.cnv                 (a linked Connection, when both are the same ROM)
 
 ROMs/Tamagotchi/                            (anywhere you like)
 ├── tama.bin
@@ -80,7 +82,7 @@ containing the 8 hex digits, e.g. `5aaf34fb`.
 The dumps carry a "low battery" flag from when they were read; the core clears
 it, as if you put a fresh battery in.
 
-## Linking two consoles (Paradise playdates, gifts, My Lab)
+## Linking two consoles (Paradise playdates, gifts, My Lab, Connection infrared)
 
 The core can run a second Paradise or a My Lab next to the first, with their
 prongs connected, so playdates (and breeding), gifts and downloads work like
@@ -91,7 +93,7 @@ two toys docked together.
    `system/tamagotchi/link/`. Only one file goes there; the first one by name
    is used. It can be another shell (Land with Water) or the same ROM again
    (a second pet).
-3. Quick Menu > Core Options > **Paradise / My Lab: link a second console** >
+3. Quick Menu > Core Options > **Link a second console** >
    enabled, then Close Content and load your main ROM again.
 
 Both screens show side by side. **Select** switches which console the buttons
@@ -110,6 +112,15 @@ firmware. In testing, Neon Planets has the matching menus under CONNECTION
 Water only offer PLAYDATE and GIFTS, and the lab's LAB INVITE turns those down.
 As on the toys, these menus also need a grown pet ("STILL CAN'T USE!"
 otherwise).
+
+**Connection** links by infrared, like two toys pointed at each other. Put a
+second Connection ROM (512 KB, the same dump is fine) in
+`system/tamagotchi/link/`, turn the option on and reload. On each console pick
+the connection icon (the sixth one: press A, RetroPad Y, five times from the
+main screen),
+then B, choose VER.3 (or OTHERS) and then GAME, PRESENT or VISIT. When both
+say STAND BY, press B on one of them. The pet can't be sick, hungry, asleep or
+needing attention, or the toy just beeps.
 
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can

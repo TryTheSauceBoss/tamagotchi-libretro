@@ -1,34 +1,46 @@
-# Connection v3 infrared: research notes
+# Connection v3 infrared
 
-Work in progress. Nothing here is wired into the core yet.
+How the Connection V3 talks over infrared, as worked out for this core.
 
-## What the firmware's factory test code shows
+## Hardware
 
-The fixed bank holds a factory test program at $C000 (reset at $C000, IRQ at $C03C,
-dispatch on the value read from port $08). Its tests name hardware the game itself
-never seems to touch:
+- Transmit: port $0B bit 2 drives the IR LED (with $2B bit 2 set as output).
+  The firmware toggles it in a software loop (bank 0 $926C, about 26 cycles a
+  period) to make the carrier.
+- Receive: port $0A bit 2 is the demodulator output, low while a carrier is
+  seen ($2A bit 2 clear = input). The firmware polls it in counted loops
+  (bank 0 $8FE4-$91A0).
+- No interrupts are involved; everything is cycle-counted at the nominal
+  4 MHz.
 
-- $19-$1F look like a serial (UART-style) block: $19 control (write $20 to reset,
-  then $C0 to enable), $1A status (bit 0 ready, bit 7 byte received), $1E/$1F baud
-  divisor (table at $C3FE/$C408, normal init $004B), $1B data. Test $C3AE sends
-  $50..$FF and checks each byte comes back (loopback).
-- IRQ flag bit 6 = serial TX ready, bit 7 = serial RX (from the test IRQ handler).
-- $14-$17 is a second tone/timer channel (same layout as $10-$13); test $C4FE runs it
-  as a carrier together with the serial block, which is what an IR transmitter needs.
-- $30-$36 is another serial block (SPI-like, test $C430).
+## Framing (bank 0 $91A3 transmit, $8FE4 receive)
 
-## What the game does
+- Start: two long marks (about 9600 cycles), then a space of about 2350 cycles.
+- Each byte, LSB first: a 468-cycle mark, then a 700-cycle space for 0 or a
+  1288-cycle space for 1. The first byte is the negated length.
+- The receive thresholds come from RAM $016C-$016F, computed at boot from a
+  clock calibration (fixed bank $DC03 calling bank 2 $AD4D). That routine
+  counts the tone timer ($10/$11, counting at CPU/64) across one tick of the
+  level-2 voltage detector and expects about 31250, giving 1000 in
+  $03A4/$03A5 and thresholds $7A/$B8/$DF/$D4.
 
-- The game only ever enables IRQ mask $2C (bits 5, 3, 2). It never enables bits 6/7.
-- No game code found that reads or writes $19-$1F or $30-$36 (zero-page or absolute).
-- Connection menu: icon 10 = FRIEND/PRESENT/POINT/FAMILY list; icon 14 (heart) = connect.
-  Heart + B shows the stand-by face; B again returns to the main screen in under
-  two seconds with no I/O beyond the usual timer/LCD/EEPROM registers.
-- FRIEND needs $04FE/$04FF != 0 (set by bank 0 $9328/$933B).
+## Emulation
 
-## Next things to try
+- `src/conn.c` holds two consoles; `cn_run_pair` runs them to the same link
+  time in 24-cycle slices. A receiver sees a carrier while the other console's
+  LED lit within the last 96 cycles.
+- The tone timer reads back its count, so a fresh boot calibrates correctly.
+  Saves from before that have zero thresholds; loading one puts in the
+  nominal values.
 
-- Emulate the $19-$1F block (with loopback between two instances) and see whether the
-  heart stand-by path changes once the status register reports ready.
-- Trace the heart icon's second B press on a pet that is old enough (the manual says
-  both must be past baby/child) — the child save used so far may be refused silently.
+## Factory test program
+
+The fixed bank also holds a factory test program at $C000 that exercises a
+UART-style block at $19-$1F, a second tone channel at $14-$17 and an SPI-like
+block at $30-$36. The game itself never uses them.
+
+## Menus
+
+Connection icon = the sixth icon ($70 = 6). B opens PLAYMATE? (VER.3 /
+OTHERS), then GAME / PRESENT / VISIT, then STAND BY. The pet is refused if
+$6C bit 0 is set (needs care) or other state flags are set.

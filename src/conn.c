@@ -56,10 +56,105 @@ typedef struct {
 
 #define CN_MAGIC 0x434E5632u /* "CNV2" */
 
-static cn_state_t s;
-static uint8_t *rom;
-static size_t rom_len;
-static unsigned pages;
+/* Two consoles can run side by side (infrared link); `s`, `rom` and `pages`
+ * always mean the one selected with cn_select(). */
+static cn_state_t st[2];
+static int cur;
+#define s (st[cur])
+static uint8_t *roms[2];
+static size_t rom_lens[2];
+static unsigned pagesv[2];
+#define rom (roms[cur])
+#define rom_len (rom_lens[cur])
+#define pages (pagesv[cur])
+
+/* ------------------------------------------------------------------------- */
+/* Infrared: the firmware bit-bangs it. Transmit is port $0B bit 2 (LED on    */
+/* while 1 and $2B bit 2 makes it an output), toggled in software to make the */
+/* carrier; receive is port $0A bit 2, low while the demodulator sees a       */
+/* carrier. Linked consoles count cycles from a shared start so each can see  */
+/* when the other's LED last lit.                                             */
+/* ------------------------------------------------------------------------- */
+
+#define IR_HOLD 96 /* demodulator stays low this many cycles after a carrier pulse */
+static int ir_linked;
+static uint64_t ir_base[2];   /* st[i].now when the link started */
+static uint64_t ir_lit[2];    /* link time the LED was last on (+1; 0 = never) */
+static uint64_t ir_clock;     /* link time both consoles have reached */
+
+static uint64_t ir_time(void)
+{
+  return s.now - ir_base[cur];
+}
+
+/* The tone timer ($10/$11 reload, $0F bit 5 run) counts up at CPU/64. Only
+ * the boot-time clock calibration reads it back: it counts over one tick of
+ * the level-2 voltage detector and gets 31250 at the nominal 4 MHz, which
+ * sets the infrared timing thresholds at $016C-$016F. */
+static uint64_t tmr_t0[2];
+static uint16_t tmr_val[2];
+static int tmr_on[2];
+
+static uint16_t tmr_now(void)
+{
+  uint16_t reload = (uint16_t)(s.io[0x10] | s.io[0x11] << 8);
+  uint32_t span = 0x10000u - reload, n;
+  if (!tmr_on[cur])
+    return tmr_val[cur];
+  n = (uint32_t)((s.now - tmr_t0[cur]) / 64);
+  return (uint16_t)(reload + (span ? n % span : 0));
+}
+
+static void tmr_write(uint16_t a, uint8_t v)
+{
+  if (a == 0x0F) {
+    int on = (v & 0x20) != 0;
+    if (on && !tmr_on[cur]) {
+      tmr_t0[cur] = s.now;
+      tmr_on[cur] = 1;
+    } else if (!on && tmr_on[cur]) {
+      tmr_val[cur] = tmr_now();
+      tmr_on[cur] = 0;
+    }
+  } else {
+    /* reloading restarts the count */
+    tmr_t0[cur] = s.now;
+    tmr_val[cur] = (uint16_t)(s.io[0x10] | s.io[0x11] << 8);
+  }
+}
+
+static int ir_log = -1;
+static int ir_led[2], ir_seen[2];
+
+static void ir_tx_update(void)
+{
+  int on = (s.io[0x0B] & s.io[0x2B] & 4) != 0;
+  if (ir_log < 0)
+    ir_log = getenv("CN_IRLOG") ? atoi(getenv("CN_IRLOG")) : 0;
+  if (ir_linked && on)
+    ir_lit[cur] = ir_time() + 1;
+  if (ir_log && on != ir_led[cur] && !on)
+    ; /* edges inside the carrier are too many to print */
+  ir_led[cur] = on;
+}
+
+static int ir_rx_carrier(void)
+{
+  uint64_t lit, t;
+  if (!ir_linked)
+    return 0;
+  lit = ir_lit[cur ^ 1];
+  t = ir_time();
+  {
+    int c = lit && lit - 1 + IR_HOLD >= t;
+    if (ir_log < 0)
+      ir_log = getenv("CN_IRLOG") ? atoi(getenv("CN_IRLOG")) : 0;
+    if (ir_log > 1 || (ir_log && c != ir_seen[cur]))
+      fprintf(stderr, "IR %d rx %d t=%llu lit=%llu pc=%04X\n", cur, c, (unsigned long long)t, (unsigned long long)lit, s.cpu.pc);
+    ir_seen[cur] = c;
+    return c;
+  }
+}
 
 static uint8_t rev8(uint8_t v)
 {
@@ -261,6 +356,12 @@ static uint8_t bus_read_io(uint16_t a)
     case 0x01: return s.ist;
     case 0x08: return (uint8_t)((s.io[8] & ~7) | (s.keys & 7));
     case 0x09: return port9_read();
+    case 0x10: return (uint8_t)tmr_now();
+    case 0x11: return (uint8_t)(tmr_now() >> 8);
+    case 0x0A:
+      if (s.io[0x2A] & 4)
+        return s.io[0x0A];
+      return (uint8_t)((s.io[0x0A] & ~4) | (ir_rx_carrier() ? 0 : 4));
     case 0x3E: return rev8(s.io[0x3E]);
     case 0x3F: return (uint8_t)(s.io[0x3F] << 4 | s.io[0x3F] >> 4);
     default: return s.io[a];
@@ -279,6 +380,10 @@ static void bus_write(void *u, uint16_t a, uint8_t v)
     case 0x00: s.bank = v; break;
     }
     s.io[a] = v;
+    if (a == 0x0B || a == 0x2B)
+      ir_tx_update();
+    if (a == 0x0F || a == 0x10 || a == 0x11)
+      tmr_write(a, v);
     if (a == 0x09 || a == 0x2D) {
       if (i2c_log > 1)
         fprintf(stderr, "p9 %s=%02X dir=%02X pc=%04X\n", a == 9 ? "out" : "dir", v, s.io[0x2D], s.cpu.pc);
@@ -286,10 +391,11 @@ static void bus_write(void *u, uint16_t a, uint8_t v)
     }
     return;
   }
-  if (a < 0x4000)
+  if (a < 0x4000) {
     if (a >= 0x0800 && (a < 0x3E00 || a >= 0x3F00) && io_log > 0 && getenv("CN_HILOG"))
       fprintf(stderr, "HI w %04X=%02X pc=%04X\n", a, v, s.cpu.pc);
     s.ram[a] = v;
+  }
 }
 
 /* $38 is the low-voltage detector: bit 7 enables it, the low bits pick the
@@ -326,6 +432,7 @@ int cn_probe(const uint8_t *r, size_t len)
 int cn_init(const uint8_t *r, size_t len)
 {
   cn_deinit();
+  cur = 0;
   rom = (uint8_t *)malloc(len);
   if (!rom)
     return 0;
@@ -338,10 +445,82 @@ int cn_init(const uint8_t *r, size_t len)
 
 void cn_deinit(void)
 {
-  s.magic = 0;
+  int i;
+  for (i = 0; i < 2; i++) {
+    st[i].magic = 0;
+    free(roms[i]);
+    roms[i] = NULL;
+    rom_lens[i] = 0;
+  }
+  cur = 0;
+  ir_linked = 0;
+}
+
+void cn_select(int which)
+{
+  cur = which ? 1 : 0;
+}
+
+int cn_partner_init(const uint8_t *r, size_t len)
+{
+  int was = cur;
+  if (!cn_probe(r, len))
+    return 0;
+  cur = 1;
   free(rom);
-  rom = NULL;
-  rom_len = 0;
+  rom = (uint8_t *)malloc(len);
+  if (!rom) {
+    cur = was;
+    return 0;
+  }
+  memcpy(rom, r, len);
+  rom_len = len;
+  pages = (unsigned)(len / PAGE);
+  s.magic = 0;
+  cn_reset();
+  cur = was;
+  return 1;
+}
+
+void cn_link_start(void)
+{
+  ir_base[0] = st[0].now;
+  ir_base[1] = st[1].now;
+  ir_lit[0] = ir_lit[1] = 0;
+  ir_clock = 0;
+  ir_linked = roms[0] && roms[1];
+  if (getenv("CN_IRLOG")) fprintf(stderr, "IR link start %d\n", ir_linked);
+}
+
+void cn_link_stop(void)
+{
+  ir_linked = 0;
+}
+
+static void run_to(uint64_t end);
+
+#define IR_SLICE 24 /* cycles each console runs before the other catches up */
+
+void cn_run_pair(uint64_t cycles)
+{
+  uint64_t done = 0;
+  int was = cur;
+  if (!ir_linked) {
+    cn_run(cycles);
+    return;
+  }
+  /* each console runs to the same link time, so instruction overshoot
+     never lets one drift ahead of the other */
+  while (done < cycles) {
+    uint64_t n = cycles - done < IR_SLICE ? cycles - done : IR_SLICE;
+    ir_clock += n;
+    cur = 0;
+    run_to(ir_base[0] + ir_clock);
+    cur = 1;
+    run_to(ir_base[1] + ir_clock);
+    done += n;
+  }
+  cur = was;
 }
 
 void cn_reset(void)
@@ -429,7 +608,11 @@ static int idle_loop(void)
 
 void cn_run(uint64_t cycles)
 {
-  uint64_t end = s.now + cycles;
+  run_to(s.now + cycles);
+}
+
+static void run_to(uint64_t end)
+{
   if (!rom)
     return;
   while (s.now < end) {
@@ -544,6 +727,17 @@ int cn_state_load(const uint8_t *in, size_t len)
   if (tmp.magic != CN_MAGIC)
     return 0;
   s = tmp;
+  /* saves made before the tone timer could be read back booted with a clock
+     calibration of 0, which leaves the infrared thresholds at 0; put in the
+     values the nominal clock gives */
+  if (!s.ram[0x16C] && !s.ram[0x16D] && !s.ram[0x16E] && !s.ram[0x16F]) {
+    s.ram[0x16C] = 0x7A;
+    s.ram[0x16D] = 0xB8;
+    s.ram[0x16E] = 0xDF;
+    s.ram[0x16F] = 0xD4;
+    s.ram[0x3A4] = 0xE8;
+    s.ram[0x3A5] = 0x03;
+  }
   s.cpu.read = bus_read;
   s.cpu.write = bus_write;
   s.cpu.user = NULL;
@@ -555,6 +749,11 @@ void cn_test_poke(uint16_t addr, uint8_t v)
 {
   if (addr < 0x4000)
     s.ram[addr] = v;
+}
+
+uint8_t cn_test_peek(uint16_t addr)
+{
+  return addr < 0x40 ? s.io[addr] : addr < 0x4000 ? s.ram[addr] : 0;
 }
 
 #ifdef CN_DEBUG
