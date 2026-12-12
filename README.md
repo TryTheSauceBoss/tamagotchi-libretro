@@ -117,9 +117,8 @@ otherwise).
 second Connection ROM (512 KB, the same dump is fine) in
 `system/tamagotchi/link/`, turn the option on and reload. On each console pick
 the connection icon (the sixth one: press A, RetroPad Y, five times from the
-main screen),
-then B, choose VER.3 (or OTHERS) and then GAME, PRESENT or VISIT. When both
-say STAND BY, press B on one of them. The pet can't be sick, hungry, asleep or
+main screen), then B, choose VER.3 (or OTHERS) and then GAME, PRESENT or
+VISIT. When both say STAND BY, press B on one of them. The pet can't be sick, hungry, asleep or
 needing attention, or the toy just beeps.
 
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
