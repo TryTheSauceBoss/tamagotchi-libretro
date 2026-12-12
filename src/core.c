@@ -1567,7 +1567,11 @@ static time_t local_now(void)
 #endif
   lt.tm_isdst = 0;
   ut.tm_isdst = 0;
-  return now + (time_t)difftime(mktime(&lt), mktime(&ut));
+  {
+    /* test/drive.c "shift" moves the clock forward (seconds) */
+    const char *shift = getenv("TAMA_TEST_CLOCK_SHIFT");
+    return now + (time_t)difftime(mktime(&lt), mktime(&ut)) + (time_t)(shift ? atol(shift) : 0);
+  }
 }
 
 static void co_write_save(void)
