@@ -9,3 +9,4 @@ test/harness
 *.key
 *.bin
 paradise/Cargo.lock
+test/drive

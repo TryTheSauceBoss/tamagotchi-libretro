@@ -36,7 +36,9 @@ RetroArch/
 ├── info/
 │   └── tamagotchi_libretro.info            (optional: gives the core its display name)
 ├── system/
-│   └── tamagotchi/keys/<id>.key            (created automatically, Paradise/My Lab only)
+│   └── tamagotchi/
+│       ├── keys/<id>.key                   (created automatically, Paradise/My Lab only)
+│       └── link/<partner rom>.bin          (optional: the second console for linking, see below)
 └── saves/
     ├── <rom name>.tama                     (classic models)
     ├── <rom name>.tgo                      (Tama-Go, includes its EEPROM)
@@ -44,7 +46,9 @@ RetroArch/
     ├── <rom name>.colsav                   (iD / iD L / P's / 4U / m!x: the flash sectors the game rewrote)
     ├── <rom name>.mtsav                    (Meets / On: the flash sectors the game rewrote + clock offset)
     ├── <rom name>.smsav                    (Smart: the flash sectors the game rewrote + clock)
-    └── <rom name>.pdzsav                   (Paradise / My Lab)
+    ├── <rom name>.pdzsav                   (Paradise / My Lab)
+    ├── <partner rom>.pdzsav                (the linked console's own save)
+    └── <rom name>.link.pdzsav              (the linked console, when both are the same ROM)
 
 ROMs/Tamagotchi/                            (anywhere you like)
 ├── tama.bin
@@ -75,6 +79,34 @@ containing the 8 hex digits, e.g. `5aaf34fb`.
 
 The dumps carry a "low battery" flag from when they were read; the core clears
 it, as if you put a fresh battery in.
+
+## Linking two consoles (Paradise playdates, gifts, My Lab)
+
+The core can run a second Paradise or a My Lab next to the first, with their
+prongs connected, so playdates (and breeding), gifts and downloads work like
+two toys docked together.
+
+1. Load the partner ROM on its own once, so its key is found and cached.
+2. Put a copy of the partner ROM (`.bin` or `.zip`) in
+   `system/tamagotchi/link/`. Only one file goes there; the first one by name
+   is used. It can be another shell (Land with Water) or the same ROM again
+   (a second pet).
+3. Quick Menu > Core Options > **Paradise / My Lab: link a second console** >
+   enabled, then Close Content and load your main ROM again.
+
+Both screens show side by side. **Select** switches which console the buttons
+drive; the pink bar under a screen shows which one has them. Sound from both
+plays, each leaning to its own side.
+
+For a playdate: on each console, zoom out to space, open the menu with A,
+choose CONNECTION, then PLAYDATE. When both say "connect two devices", press
+B on either. Babies can't connect yet ("STILL CAN'T USE!"); from the kid
+stage they can.
+
+The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
+`<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can
+also load it on its own later. Two consoles take twice the work; the core runs
+them on two CPU cores at once.
 
 ## Controls
 
