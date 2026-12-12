@@ -48,6 +48,7 @@ const MY_LAB_DRIVER: &[u8] = &[
     0x81, 0xb0, 0x49, 0xf2, 0x04, 0x00, 0xc4, 0xf2, 0x02, 0x00, 0x00, 0x68, 0x18, 0xb1, 0xff, 0xe7,
 ];
 
+#[derive(Clone)]
 pub struct Paradise {
     cpu: Cpu,
     bus: MemoryBus,
@@ -550,6 +551,9 @@ pub unsafe extern "C" fn pdz_create(data: *const u8, len: usize, key: u32, has_k
     periph.port1.periodique = Some((if my_lab { 12 } else { TE_PIN }, TE_DEMI_PERIODE));
     periph.display = if my_lab { DisplayController::for_my_lab() } else { DisplayController::default() };
 
+    if std::env::var_os("PDZ_MMIO_TRACE").is_some() {
+        bus.mmio_trace.enabled = true;
+    }
     let mut cpu = Cpu::default();
     cpu.reset(&mut bus, &mut periph);
     let mut m = Paradise {
@@ -590,6 +594,17 @@ pub unsafe extern "C" fn pdz_create(data: *const u8, len: usize, key: u32, has_k
 
 #[no_mangle]
 pub unsafe extern "C" fn pdz_destroy(m: *mut Paradise) {
+    if let Some(p) = m.as_ref() {
+        if p.bus.mmio_trace.enabled {
+            eprintln!("MMIO trace ({}):", if p.my_lab { "my lab" } else { "paradise" });
+            for (a, st) in &p.bus.mmio_trace.unknown {
+                eprintln!("  unknown {:08x} r{} w{} last {:x} pc {:08x}", a, st.reads, st.writes, st.last_write, st.first_pc);
+            }
+            for (a, st) in &p.bus.mmio_trace.off_map {
+                eprintln!("  offmap {:08x} r{} w{} pc {:08x}", a, st.reads, st.writes, st.first_pc);
+            }
+        }
+    }
     if !m.is_null() {
         drop(Box::from_raw(m));
     }
@@ -659,6 +674,48 @@ pub unsafe extern "C" fn pdz_link_give(m: *mut Paradise, data: *const u8, len: u
 pub unsafe extern "C" fn pdz_run(m: *mut Paradise, micros: u32) {
     let Some(m) = m.as_mut() else { return };
     m.run(micros as u64 * (CYCLES_PAR_SECONDE / 1_000_000));
+}
+
+/// In-memory copy of a running console (for test tools). Null for the Pix,
+/// whose external peripheral can't be copied.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_snapshot(m: *const Paradise) -> *mut Paradise {
+    match m.as_ref() {
+        Some(m) if !m.pix => Box::into_raw(Box::new(m.clone())),
+        _ => core::ptr::null_mut(),
+    }
+}
+
+/// Puts a console back to a snapshot taken with `pdz_snapshot`.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_snapshot_load(m: *mut Paradise, snap: *const Paradise) {
+    if let (Some(m), Some(snap)) = (m.as_mut(), snap.as_ref()) {
+        *m = snap.clone();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pdz_snapshot_free(snap: *mut Paradise) {
+    if !snap.is_null() {
+        drop(Box::from_raw(snap));
+    }
+}
+
+/// Test hook: writes the console's flash as the emulator sees it.
+#[no_mangle]
+pub unsafe extern "C" fn pdz_debug_dump_flash(m: *const Paradise, path: *const core::ffi::c_char) -> i32 {
+    let (Some(m), false) = (m.as_ref(), path.is_null()) else { return 0 };
+    let p = core::ffi::CStr::from_ptr(path).to_string_lossy().into_owned();
+    std::fs::write(p, &m.bus.flash.data).is_ok() as i32
+}
+
+/// Test hook: reads memory as the CPU sees it (XIP decryption included).
+#[no_mangle]
+pub unsafe extern "C" fn pdz_debug_read(m: *mut Paradise, addr: u32, out: *mut u8, len: usize) {
+    let Some(m) = m.as_mut() else { return };
+    for i in 0..len {
+        *out.add(i) = m.bus.read_u8(addr.wrapping_add(i as u32), &mut m.periph, &m.cpu.nvic);
+    }
 }
 
 struct PairPtr(*mut Paradise);
