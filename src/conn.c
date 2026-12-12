@@ -361,6 +361,10 @@ void cn_reset(void)
 #ifdef CN_DEBUG
   if (getenv("CN_COV")) {
     cov_on = sscanf(getenv("CN_COV"), "%lf,%lf,%lf,%lf", &cov_a0, &cov_a1, &cov_b0, &cov_b1) == 4;
+  if (cov_on) {
+    static int registered;
+    if (!registered++) atexit(cn_cov_dump);
+  }
   }
   if (getenv("CN_PC"))
     dbg_pc = (unsigned)strtol(getenv("CN_PC"), NULL, 16);
@@ -437,7 +441,10 @@ void cn_run(uint64_t cycles)
         fprintf(stderr, "\n");
       }
       if (cov_on) {
-        double tt = (double)s.now / CN_FCPU;
+        static uint64_t cov_base = (uint64_t)-1;
+        double tt;
+        if (cov_base == (uint64_t)-1) cov_base = s.now; /* windows count from the first run */
+        tt = (double)(s.now - cov_base) / CN_FCPU;
         unsigned key = (s.cpu.pc >= 0x4000 && s.cpu.pc < 0xC000 ? (s.bank & 15) : 16) * 0x10000u + s.cpu.pc;
         if (tt >= cov_a0 && tt < cov_a1) cov[key] |= 1;
         if (tt >= cov_b0 && tt < cov_b1) cov[key] |= 2;
