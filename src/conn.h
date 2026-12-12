@@ -28,4 +28,16 @@ size_t cn_state_size(void);
 void cn_state_save(uint8_t *out);
 int cn_state_load(const uint8_t *in, size_t len);
 
+/* A second console for the infrared link. cn_select(0/1) picks which one the
+ * other calls act on (buttons, LCD, tone, state). */
+int cn_partner_init(const uint8_t *rom, size_t len);
+void cn_select(int which);
+/* Join the two consoles' infrared ports; cn_run_pair runs both in lock step. */
+void cn_link_start(void);
+void cn_link_stop(void);
+void cn_run_pair(uint64_t cycles);
+
+void cn_test_poke(uint16_t addr, uint8_t v);
+uint8_t cn_test_peek(uint16_t addr);
+
 #endif

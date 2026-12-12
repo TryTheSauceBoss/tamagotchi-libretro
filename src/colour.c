@@ -626,9 +626,33 @@ static uint8_t *ram_ptr(uint32_t a)
   return NULL;
 }
 
+/* I/O access histogram (CO_IOHIST=1), printed when the model is unloaded; used
+   to find which registers a feature touches. */
+static uint32_t io_hist[IO_SIZE][2];
+static int io_hist_on = -1;
+
+static void io_hist_note(uint32_t o, int w)
+{
+  if (io_hist_on < 0)
+    io_hist_on = getenv("CO_IOHIST") != NULL;
+  if (io_hist_on && o < IO_SIZE)
+    io_hist[o][w]++;
+}
+
+static void io_hist_dump(void)
+{
+  unsigned o;
+  if (io_hist_on <= 0)
+    return;
+  for (o = 0; o < IO_SIZE; o++)
+    if (io_hist[o][0] || io_hist[o][1])
+      fprintf(stderr, "IOH %04X r%u w%u\n", o, io_hist[o][0], io_hist[o][1]);
+}
+
 static uint32_t io_read(uint32_t o, int size)
 {
   uint32_t v;
+  io_hist_note(o, 0);
 #ifdef CO_DEBUG
   if (getenv("CO_IOLOG")) fprintf(stderr, "ior%d %04X pc=%07X t=%.3f\n", size, o, s.cpu.pc, (double)s.now / CO_FCLK);
 #endif
@@ -716,6 +740,7 @@ static void l27_io_write(uint32_t o, uint32_t v, int size)
 
 static void io_write(uint32_t o, uint32_t v, int size)
 {
+  io_hist_note(o, 1);
   int i;
   if (l27) {
 #ifdef CO_DEBUG
@@ -997,6 +1022,7 @@ int co_init(const uint8_t *rom, size_t len)
 
 void co_deinit(void)
 {
+  io_hist_dump();
   free(flash);
   free(orig);
   free(dirty);
