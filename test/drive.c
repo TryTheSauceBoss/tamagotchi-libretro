@@ -1,7 +1,14 @@
 /* Interactive headless frontend: reads commands on stdin.
  *   run N            run N frames
- *   press BTN N      hold BTN (Y B A X L R U D LEFT RIGHT SEL START) N frames, then release
+ *   press BTN N      hold BTN (Y B A X L R U D LEFT RIGHT SEL START) N frames, then release (Y+A holds both)
  *   shot FILE        write current frame as PPM
+ *   give TEXT        bytes for the main console's link line (\r \n \xHH escapes)
+ *   take             print what the main console sent on its link line
+ *   env NAME VALUE   set (or with -, unset) an environment variable
+ *   mark TEXT        print a marker line on stderr
+ *   shift N          move the Paradise wall clock forward N seconds
+ *   snap N / load N  keep / restore an in-memory snapshot (Paradise models)
+ *   dump N FILE      console N (0 main, 1 partner) flash to FILE; FILE@ADDR+LEN (hex) dumps memory as the CPU sees it
  *   quit
  * prints "ok" after each command. */
 #include <dlfcn.h>
@@ -52,7 +59,14 @@ int main(int argc, char **argv)
     char a[64] = "", b[256] = ""; int k = 0, i;
     sscanf(line, "%63s %255s %d", a, b, &k);
     if (!strcmp(a, "run")) { k = atoi(b); for (i = 0; i < k; i++) p_retro_run(); }
-    else if (!strcmp(a, "press")) { int id = bid(b); pressed[id] = 1; for (i = 0; i < k; i++) p_retro_run(); pressed[id] = 0; p_retro_run(); }
+    else if (!strcmp(a, "press")) {
+      /* BTN may combine buttons with '+', e.g. Y+A */
+      char *t, *save = NULL;
+      for (t = strtok_r(b, "+", &save); t; t = strtok_r(NULL, "+", &save)) pressed[bid(t)] = 1;
+      for (i = 0; i < k; i++) p_retro_run();
+      memset(pressed, 0, sizeof(pressed));
+      p_retro_run();
+    }
     else if (!strcmp(a, "shot")) {
       unsigned x, y; FILE *o = fopen(b, "wb"); fprintf(o, "P6 %u %u 255\n", W, H);
       for (y = 0; y < H; y++) for (x = 0; x < W; x++) {
@@ -62,6 +76,51 @@ int main(int argc, char **argv)
       }
       fclose(o);
     }
+    else if (!strcmp(a, "snap") || !strcmp(a, "load")) {
+      int (*snap)(int, int) = (int (*)(int, int))dlsym(h, "retro_tama_test_snapshot");
+      if (!snap || !snap(atoi(b), a[0] == 'l')) fprintf(stderr, "snapshot %s %s failed\n", a, b);
+    }
+    else if (!strcmp(a, "shift")) {
+      /* move the consoles' wall clock forward by N seconds */
+      static long total;
+      char v[32];
+      total += atol(b);
+      snprintf(v, sizeof(v), "%ld", total);
+      setenv("TAMA_TEST_CLOCK_SHIFT", v, 1);
+    }
+    else if (!strcmp(a, "give")) {
+      /* give TEXT: bytes for the main console's link line; \r \n \xHH escapes */
+      void (*give)(const uint8_t *, size_t) = (void (*)(const uint8_t *, size_t))dlsym(h, "retro_tama_test_give");
+      uint8_t out[256]; size_t n = 0; const char *p = line + 5;
+      while (*p && *p != '\n' && n < sizeof(out)) {
+        if (p[0] == '\\' && p[1] == 'r') { out[n++] = '\r'; p += 2; }
+        else if (p[0] == '\\' && p[1] == 'n') { out[n++] = '\n'; p += 2; }
+        else if (p[0] == '\\' && p[1] == 'x') { unsigned v; sscanf(p + 2, "%2x", &v); out[n++] = (uint8_t)v; p += 4; }
+        else out[n++] = (uint8_t)*p++;
+      }
+      if (give) give(out, n);
+    }
+    else if (!strcmp(a, "take")) {
+      size_t (*take)(uint8_t *, size_t) = (size_t (*)(uint8_t *, size_t))dlsym(h, "retro_tama_test_take");
+      uint8_t buf[4096]; size_t n = take ? take(buf, sizeof(buf)) : 0, j;
+      fprintf(stderr, "TAKE %u:", (unsigned)n);
+      for (j = 0; j < n && j < 200; j++) fputc(buf[j] >= 32 && buf[j] < 127 ? buf[j] : '.', stderr);
+      fputc('\n', stderr);
+    }
+    else if (!strcmp(a, "env")) {
+      /* env NAME VALUE (VALUE "-" unsets) */
+      char v[128] = "";
+      sscanf(line, "%*s %*s %127s", v);
+      if (!strcmp(v, "-")) unsetenv(b); else setenv(b, v, 1);
+    }
+    else if (!strcmp(a, "dump")) {
+      /* dump N FILE: flash of console N (0 main, 1 linked partner) */
+      int (*dump)(int, const char *) = (int (*)(int, const char *))dlsym(h, "retro_tama_test_dump");
+      char f[256] = "";
+      sscanf(line, "%*s %*s %255s", f);
+      if (!dump || !dump(atoi(b), f)) fprintf(stderr, "dump failed\n");
+    }
+    else if (!strcmp(a, "mark")) fprintf(stderr, "MARK %s\n", b);
     else if (!strcmp(a, "quit")) break;
     printf("ok\n"); fflush(stdout);
   }

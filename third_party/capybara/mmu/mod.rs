@@ -170,7 +170,7 @@ pub struct MmioStat {
     pub first_pc: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MmioTrace {
     pub enabled: bool,
     /// Registres touches sans modele derriere.
@@ -348,6 +348,23 @@ pub struct MemoryBus {
     /// Empty on models without it.
     pub ext_ram: Vec<u8>,
     pub ext_mmio: Option<alloc::boxed::Box<dyn ExtMmio + Send>>,
+}
+
+/// tamagotchi-libretro: snapshots. The Pix's external peripheral is not
+/// cloneable; a clone leaves it out, so callers must not snapshot a Pix.
+impl Clone for MemoryBus {
+    fn clone(&self) -> Self {
+        Self {
+            current_pc: self.current_pc,
+            flash: self.flash.clone(),
+            pram: self.pram.clone(),
+            sram: self.sram.clone(),
+            boot_rom: self.boot_rom.clone(),
+            mmio_trace: self.mmio_trace.clone(),
+            ext_ram: self.ext_ram.clone(),
+            ext_mmio: None,
+        }
+    }
 }
 
 impl Default for MemoryBus {

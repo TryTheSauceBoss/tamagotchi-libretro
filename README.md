@@ -103,6 +103,14 @@ choose CONNECTION, then PLAYDATE. When both say "connect two devices", press
 B on either. Babies can't connect yet ("STILL CAN'T USE!"); from the kid
 stage they can.
 
+**My Lab** goes in the link folder the same way. Its CONNECTION menu is on
+the lab computer. What a My Lab connection can do depends on the Paradise
+firmware. In testing, Neon Planets has the matching menus under CONNECTION
+(SPECIALFOOD for the lab's SEND FOOD, RELEASE for its LAB INVITE). Land and
+Water only offer PLAYDATE and GIFTS, and the lab's LAB INVITE turns those down.
+As on the toys, these menus also need a grown pet ("STILL CAN'T USE!"
+otherwise).
+
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can
 also load it on its own later. Two consoles take twice the work; the core runs

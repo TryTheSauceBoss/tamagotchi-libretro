@@ -59,6 +59,8 @@ pub struct UartController {
     /// still reaches the firmware.
     rx_attente: u64,
     rx_timeout: bool,
+    /// Bytes written while the controller was off (dropped).
+    pub tx_ignores: u64,
 }
 
 impl Default for UartController {
@@ -91,6 +93,7 @@ impl Default for UartController {
             rx_phase: 0,
             rx_attente: 0,
             rx_timeout: false,
+            tx_ignores: 0,
         }
     }
 }
@@ -188,8 +191,16 @@ impl UartController {
                 if dlab {
                     self.dll = (val & 0xFF) as u8;
                     self.reinitialiser_cadence();
-                } else {
+                } else if (self.ctrl & 0x01) != 0 {
                     self.ecrire_octet((val & 0xFF) as u8);
+                } else {
+                    // tamagotchi-libretro: the controller is switched off
+                    // (CTRL bit 0 clear), so the byte goes nowhere. The My Lab
+                    // writes its boot log like this after turning the UART
+                    // off; kept, those bytes left in a burst the next time it
+                    // turned the line on, and the half line in front of its
+                    // first ACK made the Paradise drop the connection.
+                    self.tx_ignores += 1;
                 }
             }
             0x04 => {
@@ -575,9 +586,15 @@ mod tests {
         assert!(uart.drain_hote().is_empty());
         assert!(uart.rx_fifo.is_empty());
 
+        // tamagotchi-libretro: a byte written while the controller is off
+        // is dropped (see write_reg), so nothing leaves when it turns on.
         uart.write_reg(0x30, 0xC1);
         uart.tick(2_100, HORLOGE);
-        assert_eq!(uart.drain_hote(), vec![0x5A]);
+        assert!(uart.drain_hote().is_empty());
+        assert_eq!(uart.tx_ignores, 1);
         assert_eq!(uart.read_reg(0x00), 0xA5);
+        uart.write_reg(0x00, 0x5A);
+        uart.tick(2_100, HORLOGE);
+        assert_eq!(uart.drain_hote(), vec![0x5A]);
     }
 }

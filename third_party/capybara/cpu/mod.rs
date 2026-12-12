@@ -13,6 +13,7 @@ pub use thumb32::Thumb32;
 use crate::emulator::mmu::MemoryBus;
 use crate::emulator::peripherals::Peripherals;
 
+#[derive(Clone)]
 pub struct Cpu {
     pub regs: Registers,
     pub nvic: Nvic,
