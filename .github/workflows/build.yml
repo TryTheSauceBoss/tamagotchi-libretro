@@ -68,7 +68,7 @@ jobs:
             tamagotchi_libretro.info
 
   release:
-    name: Publish "latest" release
+    name: Draft release for the newest build
     needs: [android, windows, linux]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -79,15 +79,27 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest build
-          prerelease: true
-          make_latest: true
-          body: Built automatically from the newest commit on main. Android users want tamagotchi_libretro_android.so.
-          files: |
-            dist/tamagotchi_libretro_android.so
-            dist/tamagotchi_libretro.dll
-            dist/tamagotchi_libretro.so
+      # Each build from main becomes a draft release: only people with write
+      # access to the repository can see or download it until the owner
+      # publishes it. Older unpublished build drafts (tags build-*) are
+      # removed so only the newest one waits for review.
+      - name: Replace the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          short="${GITHUB_SHA::7}"
+          gh api "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft and (.tag_name | startswith("build-"))) | .id' | while read -r id; do
+              gh api -X DELETE "repos/$GH_REPO/releases/$id"
+            done
+          gh release create "build-$short" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Build $short" \
+            --notes "Built automatically from commit $short on main. Android users want tamagotchi_libretro_android.so. This is a draft: publish it to make it downloadable." \
+            dist/tamagotchi_libretro_android.so \
+            dist/tamagotchi_libretro.dll \
+            dist/tamagotchi_libretro.so \
             dist/tamagotchi_libretro.info
