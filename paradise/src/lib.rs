@@ -835,6 +835,7 @@ pub unsafe extern "C" fn pdz_clock(m: *mut Paradise, now: u64) {
     let delta = target.wrapping_sub(m.periph.snsys.secondes);
     if delta > 1 && delta < 0x8000_0000 {
         // Only catch up gaps the emulation did not already cover (pauses, time away).
+        if std::env::var_os("PDZ_CLOCKLOG").is_some() { eprintln!("PDZCLK catch-up {}s", delta - 1); }
         let mut cycles = (delta - 1) as u64 * CYCLES_PAR_SECONDE;
         while cycles > 0 {
             let n = cycles.min(u32::MAX as u64) as u32;

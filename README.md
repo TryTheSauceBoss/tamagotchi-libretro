@@ -108,12 +108,26 @@ B on either. Babies can't connect yet ("STILL CAN'T USE!"); from the kid
 stage they can.
 
 **My Lab** goes in the link folder the same way. Its CONNECTION menu is on
-the lab computer. What a My Lab connection can do depends on the Paradise
-firmware. In testing, Neon Planets has the matching menus under CONNECTION
-(SPECIALFOOD for the lab's SEND FOOD, RELEASE for its LAB INVITE). Land and
-Water only offer PLAYDATE and GIFTS, and the lab's LAB INVITE turns those down.
-As on the toys, these menus also need a grown pet ("STILL CAN'T USE!"
-otherwise).
+the lab computer (the middle spot in the lab's home room). What a My Lab
+connection can do depends on the Paradise firmware. Tested with Neon Planets:
+
+- **Sending a pet to the lab:** on the Paradise, CONNECTION > RELEASE; on the
+  lab, CONNECTION > LAB INVITE. The Paradise pet flies over and lives in the
+  lab's garden from then on, and the Paradise gets a new egg. It needs an
+  adult pet.
+- **Playdate with a garden pet:** on the lab, CONNECTION > PLAYDATE, pick the
+  garden pet and say YES; on the Paradise, CONNECTION > PLAYDATE. Press B on
+  the lab when both say to connect. The Paradise pet visits the lab garden.
+  The lab needs at least one pet in its garden first.
+- SPECIALFOOD on the Paradise goes with the lab's SEND FOOD, which first needs
+  a pet saved in the lab's SIMULATION. SEND ITEM needs things made in the
+  CRAFT ROOM.
+
+Land and Water only offer PLAYDATE and GIFTS, and the lab's LAB INVITE turns
+those down. As on the toys, RELEASE and SPECIALFOOD need an adult ("STILL
+CAN'T USE!" otherwise). A Paradise doesn't open its menus while its pet is
+sick or its field is full of poop: cure it at the cell zoom level and clean the
+field first.
 
 **Connection** links by infrared, like two toys pointed at each other. Put a
 second Connection ROM (512 KB, the same dump is fine) in
@@ -178,6 +192,15 @@ Connection.
 A fresh Connection starts like a toy with its tab just pulled: press B (middle)
 to set the date and time (A changes the value, B moves on), then the birthday,
 your user name and, after the egg hatches, the pet's name.
+
+On a fresh 4U / 4U+, the name screen only offers DONE once all 8 letters are
+filled: Y scrolls the letters, B adds one. Press B on DONE, pick OK, then B
+and Y past the "FAILED" screen (that is the 4U looking for an NFC partner,
+which the core doesn't have yet).
+
+A Paradise that wakes from its screen-off sleep takes a few seconds before it
+answers the buttons again, and it does the same after a long time away while
+it catches up.
 
 Core option **Keep time running while closed** (on by default): when you come
 back, the time you were away is applied, like a real toy sitting on a shelf
