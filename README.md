@@ -50,6 +50,8 @@ RetroArch/
     ├── <partner rom>.pdzsav                (the linked console's own save)
     ├── <rom name>.link.pdzsav              (the linked console, when both are the same ROM)
     ├── <partner rom>.cnv                   (a linked Connection's own save)
+    ├── <partner rom>.colsav                (a linked iD / iD L / P's / 4U's own save)
+    ├── <rom name>.link.colsav              (the same, when both are the same ROM)
     └── <rom name>.link.cnv                 (a linked Connection, when both are the same ROM)
 
 ROMs/Tamagotchi/                            (anywhere you like)
@@ -120,6 +122,14 @@ the connection icon (the sixth one: press A, RetroPad Y, five times from the
 main screen), then B, choose VER.3 (or OTHERS) and then GAME, PRESENT or
 VISIT. When both say STAND BY, press B on one of them. The pet can't be sick, hungry, asleep or
 needing attention, or the toy just beeps.
+
+**iD L and P's** (and probably the iD and 4U, not tried yet) link by infrared
+too, with each other or across models (a P's visits an iD L). Put the partner's dump (any size, zipped is
+fine) in `system/tamagotchi/link/`, turn the option on and reload. On both,
+pick the heart icon (the fifth), then B, the partner's model (iDL, or TAMA
+iDL on the P's) and an activity (PLAY, TAKE PHOTO...). Let one of them wait on STAND BY and press
+B on the other: it calls, the one on stand-by answers. Babies, sleeping or
+sick pets can't connect. The m!x can't link yet.
 
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can

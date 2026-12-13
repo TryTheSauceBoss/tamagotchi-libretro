@@ -41,4 +41,16 @@ size_t co_state_size(void);
 void co_state_save(uint8_t *out);
 int co_state_load(const uint8_t *in, size_t len);
 
+/* A second console for the infrared link. co_select(0/1) picks which one the
+ * other calls act on. */
+int co_partner_init(const uint8_t *rom, size_t len);
+void co_select(int which);
+/* Join the two consoles' infrared ports; co_run_pair runs both in lock step. */
+void co_link_start(void);
+int co_is_linked(void);
+void co_run_pair(uint64_t cycles);
+void co_test_shift(long seconds);
+uint8_t co_test_peek(uint32_t a);
+void co_test_poke(uint32_t a, uint8_t v);
+
 #endif
