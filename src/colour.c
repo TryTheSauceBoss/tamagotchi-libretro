@@ -74,13 +74,24 @@ typedef struct {
 
 #define CO_MAGIC 0x434F4C31u /* "COL1" */
 
-static co_state_t s;
-static uint8_t *flash;   /* live flash (firmware + saves) */
-static uint8_t *orig;    /* the dump as loaded */
-static uint8_t *dirty;   /* per 8 KB block: rewritten since load */
-static uint32_t FLASH_BASE = 0x2000000u, boot_ttbr = 0x2400000u;
-static int l27; /* m!x: S1C33L27 peripherals instead of the iD's */
-static int64_t saved_wall; /* from the save's WALL trailer, 0 if none */
+/* Two consoles can run side by side (infrared link). Everything below
+ * means the one picked with co_select(). */
+static int cur;
+static co_state_t st_[2];
+static uint8_t *flash_[2];   /* live flash (firmware + saves) */
+static uint8_t *orig_[2];    /* the dump as loaded */
+static uint8_t *dirty_[2];   /* per 8 KB block: rewritten since load */
+static uint32_t FLASH_BASE_[2] = { 0x2000000u, 0x2000000u }, boot_ttbr_[2] = { 0x2400000u, 0x2400000u };
+static int l27_[2]; /* m!x: S1C33L27 peripherals instead of the iD's */
+static int64_t saved_wall_[2]; /* from the save's WALL trailer, 0 if none */
+#define s (st_[cur])
+#define flash (flash_[cur])
+#define orig (orig_[cur])
+#define dirty (dirty_[cur])
+#define FLASH_BASE (FLASH_BASE_[cur])
+#define boot_ttbr (boot_ttbr_[cur])
+#define l27 (l27_[cur])
+#define saved_wall (saved_wall_[cur])
 
 /* ------------------------------------------------------------------------- */
 /* interrupt controller                                                      */
@@ -97,7 +108,7 @@ static const src_t SRC[] = {
   { 4, 2, 46, 0x68, 0 }, { 4, 3, 47, 0x68, 0 }, { 4, 6, 50, 0x68, 4 }, { 4, 7, 51, 0x68, 4 },
   { 5, 0, 52, 0x65, 4 }, { 5, 1, 53, 0x65, 4 }, { 5, 2, 54, 0x65, 4 }, { 5, 3, 55, 0x65, 4 },
   { 6, 0, 56, 0x69, 0 }, { 6, 1, 57, 0x69, 0 }, { 6, 2, 58, 0x69, 0 },
-  { 6, 3, 60, 0x69, 4 }, { 6, 4, 61, 0x69, 4 }, { 6, 5, 62, 0x69, 4 },
+  { 6, 3, 60, 0x6C, 0 }, { 6, 4, 61, 0x6C, 0 }, { 6, 5, 62, 0x6C, 0 }, /* serial at 0xB10 */
   { 7, 2, 65, 0x6A, 4 }, { 7, 1, 64, 0x6A, 4 }, /* RTC, A/D: one priority (0x26A bits 4-6) */
   { 8, 0, 68, 0x6B, 0 }, { 8, 1, 69, 0x6B, 4 }, { 8, 2, 70, 0x6C, 0 }, { 8, 3, 71, 0x6C, 4 },
 };
@@ -133,8 +144,8 @@ static void irq_check(void)
   if (best >= 0) {
     int took = s33_interrupt(&s.cpu, SRC[best].vec, bl);
 #ifdef CO_DEBUG
-    if (getenv("CO_IRQLOG") && SRC[best].vec < 22)
-      fprintf(stderr, "irq %u took=%d psr=%X t=%.2f\n", SRC[best].vec, took, s.cpu.psr, (double)s.now / CO_FCLK);
+    if (getenv("CO_IRQLOG") && (SRC[best].vec < 22 || (SRC[best].vec >= 60 && SRC[best].vec <= 62)))
+      fprintf(stderr, "irq %u took=%d psr=%X pc=%07X c%d t=%.2f\n", SRC[best].vec, took, s.cpu.psr, s.cpu.pc, cur, (double)s.now / CO_FCLK);
 #else
     (void)took;
 #endif
@@ -632,6 +643,82 @@ static uint8_t *ram_ptr(uint32_t a)
   return NULL;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Serial channel at 0x300B10 (IrDA infrared on the iD, iD L, P's and 4U)    */
+/*   B10 transmit data, B11 receive data, B12 status (bit 0 byte received,    */
+/*   bit 1 transmit buffer empty, bits 2-4 errors, bit 5 sending), B13 mode   */
+/*   and enables, B14 IrDA, B15-B17 baud. Interrupts in group 6: bit 3 error  */
+/*   (vector 60), bit 4 received (61), bit 5 transmit empty (62).             */
+/* Linked consoles pass each byte to the other one a byte time after it is    */
+/* written, counting time from a shared start.                                */
+/* ------------------------------------------------------------------------- */
+
+/* a byte is 10 bits; the baud divisor in B16 counts 16ths of a bit at the
+   CPU clock (0x3B gives 19200 baud, the rate the firmware uses for IrDA) */
+#define SIF_BYTE (10u * 16u * ((unsigned)s.io[0xB16] + 1u))
+#define SIF_Q 256
+
+static uint64_t sif_due_[2];          /* s.now when the byte being sent is out, 0 = idle */
+static uint8_t sif_byte_[2];
+static int co_linked;
+static uint64_t link_base[2], link_clock;
+/* bytes on the way to console i: link time they arrive, and the byte */
+static uint64_t q_t[2][SIF_Q];
+static uint8_t q_b[2][SIF_Q];
+static unsigned q_r[2], q_w[2];
+static int sif_log = -1;
+
+static uint64_t link_time(void) { return s.now - link_base[cur]; }
+
+static void sif_reset(void)
+{
+  if (sif_log < 0) sif_log = getenv("CO_SIFLOG") ? atoi(getenv("CO_SIFLOG")) : 0;
+  sif_due_[cur] = 0;
+  s.io[0xB12] = 0x02;
+}
+
+static void sif_write_tx(uint8_t v)
+{
+  if (sif_log < 0) sif_log = getenv("CO_SIFLOG") ? atoi(getenv("CO_SIFLOG")) : 0;
+  if (sif_log) fprintf(stderr, "SIF %d tx %02X mode=%02X ir=%02X t=%.4f\n", cur, v, s.io[0xB13], s.io[0xB14], (double)link_time() / CO_FCLK);
+  sif_byte_[cur] = v;
+  sif_due_[cur] = s.now + SIF_BYTE;
+  s.io[0xB12] = (uint8_t)((s.io[0xB12] & ~0x02) | 0x20);
+}
+
+static void sif_rx(uint8_t v)
+{
+  if (!(s.io[0xB13] & 0x40))
+    return; /* receiver off: the light goes nowhere */
+  if (s.io[0xB12] & 1)
+    s.io[0xB12] |= 0x04; /* overrun */
+  s.io[0xB11] = v;
+  s.io[0xB12] |= 0x01;
+  irq_raise(6, 4);
+  if (sif_log > 0) fprintf(stderr, "SIF %d rx %02X t=%.4f en276=%02X pri269=%02X fl286=%02X psr=%X mode=%02X\n", cur, v, (double)link_time() / CO_FCLK, s.io[0x276], s.io[0x269], s.io[0x286], s.cpu.psr, s.io[0xB13]);
+}
+
+static void sif_advance(void)
+{
+  if (sif_due_[cur] && s.now >= sif_due_[cur]) {
+    sif_due_[cur] = 0;
+    s.io[0xB12] = (uint8_t)((s.io[0xB12] & ~0x20) | 0x02);
+    irq_raise(6, 5);
+    if (co_linked) {
+      unsigned o = cur ^ 1, w = q_w[o];
+      if (((w + 1) & (SIF_Q - 1)) != q_r[o]) {
+        q_t[o][w] = link_time();
+        q_b[o][w] = sif_byte_[cur];
+        q_w[o] = (w + 1) & (SIF_Q - 1);
+      }
+    }
+  }
+  while (co_linked && q_r[cur] != q_w[cur] && q_t[cur][q_r[cur]] <= link_time()) {
+    sif_rx(q_b[cur][q_r[cur]]);
+    q_r[cur] = (q_r[cur] + 1) & (SIF_Q - 1);
+  }
+}
+
 /* I/O access histogram (CO_IOHIST=1), printed when the model is unloaded; used
    to find which registers a feature touches. */
 static uint32_t io_hist[IO_SIZE][2];
@@ -683,6 +770,10 @@ static uint32_t io_read(uint32_t o, int size)
   }
   if (l27 && o == 0xA03) return s.io[o] & ~0x2u; /* RTC never busy */
   if (l27 && (o == 0x1300 || o == 0x1301)) s.io[0x1305] &= (uint8_t)~1u; /* reading the result clears ADCF */
+  if (!l27 && o == 0xB11)
+    s.io[0xB12] &= (uint8_t)~1u; /* reading the byte empties the buffer */
+  if (!l27 && o >= 0xB11 && o <= 0xB12 && sif_log > 1)
+    fprintf(stderr, "SIF %d r%X=%02X pc=%07X\n", cur, o, s.io[o], s.cpu.pc);
   v = s.io[o];
   if (size >= 2) v |= (uint32_t)s.io[o + 1] << 8;
   if (size == 4) v |= (uint32_t)s.io[o + 2] << 16 | (uint32_t)s.io[o + 3] << 24;
@@ -767,6 +858,21 @@ static void io_write(uint32_t o, uint32_t v, int size)
     rtc_write(o & ~3u, v);
     return;
   }
+  if (o >= 0xB11 && o <= 0xB17 && sif_log > 0)
+    fprintf(stderr, "SIF %d w%X=%02X pc=%07X t=%.4f\n", cur, o, v & 0xFF, s.cpu.pc, (double)link_time() / CO_FCLK);
+  if (((o >= 0x260 && o < 0x2C0)) && sif_log > 2)
+    fprintf(stderr, "SIF %d intc w%X=%02X pc=%07X t=%.4f\n", cur, o, v & 0xFF, s.cpu.pc, (double)link_time() / CO_FCLK);
+  if (o >= 0x3A0 && o <= 0x3A3 && sif_log > 1)
+    fprintf(stderr, "SIF %d port w%X=%02X pc=%07X t=%.4f\n", cur, o, v & 0xFF, s.cpu.pc, (double)link_time() / CO_FCLK);
+  if (o == 0xB10) {
+    sif_write_tx((uint8_t)v);
+    return;
+  }
+  if (o == 0xB12) {
+    /* the error bits clear when written 0; the others are the hardware's */
+    s.io[0xB12] = (uint8_t)((s.io[0xB12] & 0x23) | (s.io[0xB12] & v & 0x1C));
+    return;
+  }
   for (i = 0; i < size; i++)
     s.io[o + i] = (uint8_t)(v >> (8 * i));
   if (o == 0x544 && (v & 2)) {
@@ -774,6 +880,9 @@ static void io_write(uint32_t o, uint32_t v, int size)
     set_ioh(0x540, 0x3A0);
     set_ioh(0x548, 0x3A0);
     irq_raise(7, 1);
+#ifdef CO_DEBUG
+    if (getenv("CO_ADLOG")) fprintf(stderr, "AD start 26A=%02X 277=%02X 287=%02X psr=%X\n", s.io[0x26A], s.io[0x277], s.io[0x287], s.cpu.psr);
+#endif
   }
   if (o >= 0x780 && o < 0x7B0 && ((o - 0x780) & 7) == 6 && (v & 2))
     set_ioh(o - 2, 0); /* counter reset */
@@ -897,8 +1006,11 @@ static void bind_cpu(void)
 
 #define SND_RATE 44100u
 #define SND_BUF 8192u
-static int16_t snd_buf[SND_BUF];
-static unsigned snd_w, snd_r;
+static int16_t snd_buf_[2][SND_BUF];
+static unsigned snd_w_[2], snd_r_[2];
+#define snd_buf (snd_buf_[cur])
+#define snd_w (snd_w_[cur])
+#define snd_r (snd_r_[cur])
 
 /* Timer 0 runs as a PWM: compare B is the period and compare A the duty, so
  * the piezo sees a square wave of clk / (CRB + 1). A duty past the period
@@ -999,14 +1111,25 @@ const char *co_model_name(const uint8_t *rom, size_t len)
   return "Colour Tamagotchi (iD / iD L / P's / 4U)";
 }
 
+static int co_init_slot(const uint8_t *rom, size_t len);
+
 int co_init(const uint8_t *rom, size_t len)
 {
   co_deinit();
+  cur = 0;
+  return co_init_slot(rom, len);
+}
+
+static int co_init_slot(const uint8_t *rom, size_t len)
+{
+  free(flash);
+  free(orig);
+  free(dirty);
   flash = (uint8_t *)malloc(FLASH_SIZE);
   orig = (uint8_t *)malloc(FLASH_SIZE);
   dirty = (uint8_t *)calloc(FLASH_SIZE >> 13, 1);
   if (!flash || !orig || !dirty) {
-    co_deinit();
+    free(flash); free(orig); free(dirty); flash = orig = dirty = NULL;
     return 0;
   }
   memset(flash, 0xFF, FLASH_SIZE);
@@ -1028,11 +1151,81 @@ int co_init(const uint8_t *rom, size_t len)
 
 void co_deinit(void)
 {
+  int i;
   io_hist_dump();
-  free(flash);
-  free(orig);
-  free(dirty);
-  flash = orig = dirty = NULL;
+  for (i = 0; i < 2; i++) {
+    free(flash_[i]);
+    free(orig_[i]);
+    free(dirty_[i]);
+    flash_[i] = orig_[i] = dirty_[i] = NULL;
+    st_[i].magic = 0;
+  }
+  cur = 0;
+  co_linked = 0;
+}
+
+/* test hooks: read and write memory as console `cur` sees it */
+uint8_t co_test_peek(uint32_t a) { return bus_rd8(NULL, a); }
+void co_test_poke(uint32_t a, uint8_t v) { bus_wr8(NULL, a, v); }
+
+/* test hook: move the RTC (and so the game's clock) by `seconds` */
+void co_test_shift(long seconds)
+{
+  s.rtc_offset += seconds;
+}
+
+void co_select(int which)
+{
+  cur = which ? 1 : 0;
+}
+
+int co_partner_init(const uint8_t *rom, size_t len)
+{
+  int ok;
+  if (!co_probe(rom, len))
+    return 0;
+  cur = 1;
+  ok = co_init_slot(rom, len);
+  cur = 0;
+  return ok;
+}
+
+void co_link_start(void)
+{
+  link_base[0] = st_[0].now;
+  link_base[1] = st_[1].now;
+  link_clock = 0;
+  q_r[0] = q_w[0] = q_r[1] = q_w[1] = 0;
+  co_linked = flash_[0] && flash_[1] && !l27_[0] && !l27_[1];
+}
+
+int co_is_linked(void)
+{
+  return co_linked;
+}
+
+static void co_run_to(uint64_t end);
+
+#define LINK_SLICE 512u /* cycles each console runs before the other catches up */
+
+void co_run_pair(uint64_t cycles)
+{
+  uint64_t done = 0;
+  int was = cur;
+  if (!co_linked) {
+    co_run(cycles);
+    return;
+  }
+  while (done < cycles) {
+    uint64_t n = cycles - done < LINK_SLICE ? cycles - done : LINK_SLICE;
+    link_clock += n;
+    cur = 0;
+    co_run_to(link_base[0] + link_clock);
+    cur = 1;
+    co_run_to(link_base[1] + link_clock);
+    done += n;
+  }
+  cur = was;
 }
 
 void co_reset(void)
@@ -1047,6 +1240,7 @@ void co_reset(void)
   s.lc_ye = CO_LCD_H - 1;
   bind_cpu();
   snd_r = snd_w = 0;
+  sif_reset();
   s33_reset(&s.cpu, boot_ttbr);
 }
 
@@ -1091,7 +1285,11 @@ static uint64_t next_event(void)
 
 void co_run(uint64_t cycles)
 {
-  uint64_t end = s.now + cycles;
+  co_run_to(s.now + cycles);
+}
+
+static void co_run_to(uint64_t end)
+{
   if (!flash)
     return;
   while (s.now < end) {
@@ -1105,9 +1303,47 @@ void co_run(uint64_t cycles)
       static double tr_at = -2;
       static long tr_n;
       if (tr_at == -2) { tr_at = getenv("CO_TRACE") ? atof(getenv("CO_TRACE")) : -1; tr_n = getenv("CO_TRACEN") ? atol(getenv("CO_TRACEN")) : 200; }
-      if (tr_at >= 0 && (double)s.now / CO_FCLK >= tr_at && tr_n > 0) {
+      if (tr_at >= 0 && (double)(co_linked ? link_time() : s.now) / CO_FCLK >= tr_at && tr_n > 0 &&
+          (!getenv("CO_TRACEC") || atoi(getenv("CO_TRACEC")) == cur)) {
         tr_n--;
-        fprintf(stderr, "T %07X psr=%03X sp=%X cyc=%llu\n", s.cpu.pc, s.cpu.psr, s.cpu.sp, (unsigned long long)s.now);
+        fprintf(stderr, "T %07X psr=%03X sp=%X r4=%X r5=%X r6=%X cyc=%llu\n", s.cpu.pc, s.cpu.psr, s.cpu.sp, s.cpu.r[4], s.cpu.r[5], s.cpu.r[6], (unsigned long long)s.now);
+      }
+      {
+        static uint32_t ring[2][128];
+        static unsigned rp[2];
+        static int dumped[2];
+        ring[cur][rp[cur]++ & 127] = s.cpu.pc;
+        {
+          static long brk = -2;
+          if (brk == -2) brk = getenv("CO_BRK") ? strtol(getenv("CO_BRK"), NULL, 16) : -1;
+          static long watch = -2;
+          static int wv[2] = { -1, -1 };
+          if (watch == -2) watch = getenv("CO_WATCH") ? strtol(getenv("CO_WATCH"), NULL, 16) : -1;
+          if (watch >= 0) {
+            int v = bus_rd8(NULL, (uint32_t)watch) | bus_rd8(NULL, (uint32_t)watch + 1) << 8;
+            if (v != wv[cur]) {
+              fprintf(stderr, "WATCH c%d %lX=%04X pc=%X t=%.4f\n", cur, watch, v, s.cpu.pc, (double)(co_linked ? link_time() : s.now) / CO_FCLK);
+              wv[cur] = v;
+            }
+          }
+          if (brk >= 0 && s.cpu.pc == (uint32_t)brk) {
+            uint32_t p = bus_rd32(NULL, 0x84100), i;
+            fprintf(stderr, "BRK c%d t=%.4f pc=%X r4=%X r5=%X r6=%X r7=%X 8412A=%02X 84104=%02X buf=%X:", cur, (double)(co_linked ? link_time() : s.now) / CO_FCLK, s.cpu.pc, s.cpu.r[4], s.cpu.r[5], s.cpu.r[6], s.cpu.r[7], bus_rd8(NULL, 0x8412A), bus_rd8(NULL, 0x84104), p);
+            for (i = 0x40; i < 0x60 && p; i++) fprintf(stderr, " %02X", bus_rd8(NULL, p + i));
+            fprintf(stderr, " | sp:");
+            for (i = 0; i < 0x18; i++) fprintf(stderr, " %02X", bus_rd8(NULL, s.cpu.sp + i));
+            fprintf(stderr, " | C6C:");
+            for (i = 0; i < 8; i++) fprintf(stderr, " %02X", bus_rd8(NULL, 0xC6C + i));
+            fprintf(stderr, "\n");
+          }
+        }
+        if (!dumped[cur] && ((s.cpu.pc & 1) || (s.cpu.pc >= 0x2800000 && s.cpu.pc < 0x10000000))) {
+          unsigned i;
+          dumped[cur] = 1;
+          fprintf(stderr, "WILD PC c%d %07X psr=%X sp=%X; last:", cur, s.cpu.pc, s.cpu.psr, s.cpu.sp);
+          for (i = 0; i < 128; i++) fprintf(stderr, " %07X", ring[cur][(rp[cur] + i) & 127]);
+          fprintf(stderr, "\n");
+        }
       }
 #endif
       c = (uint64_t)s33_step(&s.cpu);
@@ -1116,6 +1352,7 @@ void co_run(uint64_t cycles)
     if (l27) l27_advance(c); else t16_advance(c);
     snd_advance();
     rtc_advance(c);
+    if (!l27) sif_advance();
     irq_check();
     if (s.cpu.halted && !(s.cpu.psr & S33_IE))
       s.cpu.halted = 0;
@@ -1254,7 +1491,7 @@ void co_state_save(uint8_t *out)
 int co_state_load(const uint8_t *in, size_t len)
 {
   co_state_t tmp;
-  if (len < co_state_size())
+  if (!flash || len < co_state_size())
     return 0;
   memcpy(&tmp, in, sizeof(tmp));
   if (tmp.magic != CO_MAGIC)

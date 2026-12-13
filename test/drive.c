@@ -81,6 +81,33 @@ int main(int argc, char **argv)
       int (*snap)(int, int) = (int (*)(int, int))dlsym(h, "retro_tama_test_snapshot");
       if (!snap || !snap(atoi(b), a[0] == 'l')) fprintf(stderr, "snapshot %s %s failed\n", a, b);
     }
+    else if (!strcmp(a, "ssave") || !strcmp(a, "sload")) {
+      /* ssave FILE / sload FILE: RetroArch-style save state */
+      size_t (*sz)(void) = (size_t (*)(void))dlsym(h, "retro_serialize_size");
+      bool (*ser)(void *, size_t) = (bool (*)(void *, size_t))dlsym(h, "retro_serialize");
+      bool (*unser)(const void *, size_t) = (bool (*)(const void *, size_t))dlsym(h, "retro_unserialize");
+      size_t n = sz ? sz() : 0;
+      void *mem = n ? malloc(n) : NULL;
+      FILE *sf;
+      if (mem && a[1] == 's' && ser(mem, n) && (sf = fopen(b, "wb"))) { fwrite(mem, 1, n, sf); fclose(sf); }
+      else if (mem && a[1] == 'l' && (sf = fopen(b, "rb"))) {
+        if (fread(mem, 1, n, sf) != n || !unser(mem, n)) fprintf(stderr, "sload %s failed\n", b);
+        fclose(sf);
+      }
+      free(mem);
+    }
+    else if (!strcmp(a, "costate") || !strcmp(a, "cosave")) {
+      /* costate N FILE / cosave N FILE: load/save colour console N's state */
+      int (*f)(int, const char *, int) = (int (*)(int, const char *, int))dlsym(h, "retro_tama_test_costate");
+      char fn[256] = "";
+      sscanf(line, "%*s %*s %255s", fn);
+      if (!f || !f(atoi(b), fn, !strcmp(a, "cosave"))) fprintf(stderr, "%s %s failed\n", a, fn);
+    }
+    else if (!strcmp(a, "coshift")) {
+      /* coshift N SECONDS: move colour console N's RTC */
+      void (*f)(int, long) = (void (*)(int, long))dlsym(h, "retro_tama_test_coshift");
+      if (f) f(atoi(b), (long)k);
+    }
     else if (!strcmp(a, "shift")) {
       /* move the consoles' wall clock forward by N seconds */
       static long total;
