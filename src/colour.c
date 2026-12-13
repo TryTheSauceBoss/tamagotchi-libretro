@@ -110,6 +110,7 @@ static const src_t SRC[] = {
   { 6, 0, 56, 0x69, 0 }, { 6, 1, 57, 0x69, 0 }, { 6, 2, 58, 0x69, 0 },
   { 6, 3, 60, 0x6C, 0 }, { 6, 4, 61, 0x6C, 0 }, { 6, 5, 62, 0x6C, 0 }, /* serial at 0xB10 */
   { 7, 2, 65, 0x6A, 4 }, { 7, 1, 64, 0x6A, 4 }, /* RTC, A/D: one priority (0x26A bits 4-6) */
+  { 7, 3, 68, 0x6B, 0 }, /* infrared light seen (the iD L's stand-by listens for it) */
   { 8, 0, 68, 0x6B, 0 }, { 8, 1, 69, 0x6B, 4 }, { 8, 2, 70, 0x6C, 0 }, { 8, 3, 71, 0x6C, 4 },
 };
 
@@ -670,6 +671,20 @@ static int sif_log = -1;
 
 static uint64_t link_time(void) { return s.now - link_base[cur]; }
 
+/* link time during which each console's infrared LED is sending a byte */
+static uint64_t ir_from[2], ir_to[2];
+
+/* the infrared receiver's demodulated output, which the iD L also polls on
+   P0 bit 4 (low while light arrives) to notice a partner while on STAND BY */
+static int ir_light(void)
+{
+  uint64_t t;
+  if (!co_linked)
+    return 0;
+  t = link_time();
+  return t >= ir_from[cur ^ 1] && t < ir_to[cur ^ 1];
+}
+
 static void sif_reset(void)
 {
   if (sif_log < 0) sif_log = getenv("CO_SIFLOG") ? atoi(getenv("CO_SIFLOG")) : 0;
@@ -683,11 +698,20 @@ static void sif_write_tx(uint8_t v)
   if (sif_log) fprintf(stderr, "SIF %d tx %02X mode=%02X ir=%02X t=%.4f\n", cur, v, s.io[0xB13], s.io[0xB14], (double)link_time() / CO_FCLK);
   sif_byte_[cur] = v;
   sif_due_[cur] = s.now + SIF_BYTE;
+  if (co_linked) {
+    ir_from[cur] = link_time();
+    ir_to[cur] = ir_from[cur] + SIF_BYTE;
+  }
   s.io[0xB12] = (uint8_t)((s.io[0xB12] & ~0x02) | 0x20);
 }
 
 static void sif_rx(uint8_t v)
 {
+  /* the receiver's light detector raises group 7 bit 3 whether or not the
+     serial receiver is on: that is how a console on STAND BY notices a
+     partner calling */
+  if (s.io[0x277] & 8)
+    s.io[0x287] |= 8;
   if (!(s.io[0xB13] & 0x40))
     return; /* receiver off: the light goes nowhere */
   if (s.io[0xB12] & 1)
@@ -780,7 +804,7 @@ static uint32_t io_read(uint32_t o, int size)
   if (l27 && o == 0x302) /* m!x buttons on P12-P14, active low */
     v = (v & ~0x1Cu) | ((~s.keys & 7u) << 2);
   if (!l27 && o == 0x380)
-    v = (v & ~0x47u) | 0x80u | (~s.keys & 7u); /* bit 6 low: powered, bit 7 high */
+    v = (v & ~0x57u) | 0x80u | (~s.keys & 7u) | (ir_light() ? 0 : 0x10u); /* bit 4 low: infrared light, bit 6 low: powered, bit 7 high */
   return v;
 }
 
@@ -1196,6 +1220,7 @@ void co_link_start(void)
   link_base[1] = st_[1].now;
   link_clock = 0;
   q_r[0] = q_w[0] = q_r[1] = q_w[1] = 0;
+  ir_from[0] = ir_from[1] = ir_to[0] = ir_to[1] = 0;
   co_linked = flash_[0] && flash_[1] && !l27_[0] && !l27_[1];
 }
 
