@@ -123,11 +123,11 @@ main screen), then B, choose VER.3 (or OTHERS) and then GAME, PRESENT or
 VISIT. When both say STAND BY, press B on one of them. The pet can't be sick, hungry, asleep or
 needing attention, or the toy just beeps.
 
-**iD L** (and the other colour models, iD, P's and 4U; only the iD L has been
-tried) links by infrared too. Put the partner's dump (any size, zipped is
+**iD L and P's** (and probably the iD and 4U, not tried yet) link by infrared
+too, with each other or across models (a P's visits an iD L). Put the partner's dump (any size, zipped is
 fine) in `system/tamagotchi/link/`, turn the option on and reload. On both,
-pick the heart icon (the fifth), then B, the model (iDL) and an activity
-(PLAY, SWAP ITEM, TAKE PHOTO...). Let one of them wait on STAND BY and press
+pick the heart icon (the fifth), then B, the partner's model (iDL, or TAMA
+iDL on the P's) and an activity (PLAY, TAKE PHOTO...). Let one of them wait on STAND BY and press
 B on the other: it calls, the one on stand-by answers. Babies, sleeping or
 sick pets can't connect. The m!x can't link yet.
 
