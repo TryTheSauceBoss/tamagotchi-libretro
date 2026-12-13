@@ -804,7 +804,11 @@ static uint32_t io_read(uint32_t o, int size)
   if (l27 && o == 0x302) /* m!x buttons on P12-P14, active low */
     v = (v & ~0x1Cu) | ((~s.keys & 7u) << 2);
   if (!l27 && o == 0x380)
-    v = (v & ~0x57u) | 0x80u | (~s.keys & 7u) | (ir_light() ? 0 : 0x10u); /* bit 4 low: infrared light, bit 6 low: powered, bit 7 high */
+  {
+    v = (v & ~0x47u) | 0x80u | (~s.keys & 7u); /* bit 6 low: powered, bit 7 high */
+    if (co_linked) /* bit 4 low: infrared light arriving */
+      v = (v & ~0x10u) | (ir_light() ? 0 : 0x10u);
+  }
   return v;
 }
 
