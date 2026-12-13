@@ -107,6 +107,12 @@ choose CONNECTION, then PLAYDATE. When both say "connect two devices", press
 B on either. Babies can't connect yet ("STILL CAN'T USE!"); from the kid
 stage they can.
 
+Tropical and Glacier also have two-player games: CONNECTION > MINI GAMES >
+HOCKEY or SHOOTING on both, the same way. HOCKEY was tested with two
+Tropicals: the puck crosses from one screen to the other and both keep score.
+The "connect two devices" screen gives up after a while, so set up the second
+console quickly once the first is waiting.
+
 **My Lab** goes in the link folder the same way. Its CONNECTION menu is on
 the lab computer (the middle spot in the lab's home room). What a My Lab
 connection can do depends on the Paradise firmware. Tested with Neon Planets:
@@ -123,8 +129,12 @@ connection can do depends on the Paradise firmware. Tested with Neon Planets:
   a pet saved in the lab's SIMULATION. SEND ITEM needs things made in the
   CRAFT ROOM.
 
-Land and Water only offer PLAYDATE and GIFTS, and the lab's LAB INVITE turns
-those down. As on the toys, RELEASE and SPECIALFOOD need an adult ("STILL
+The lab's PLAYDATE also works with the other shells: a Land pet (kid stage)
+visited the lab garden in testing, and Water, Sky, Jade Forest, Tropical and
+Glacier carry the same lab playdate code. RELEASE and SPECIALFOOD exist only
+on Neon Planets; the earlier shells have no code for sending a pet or food to
+the lab, so the lab's LAB INVITE and SEND FOOD can't work with them (the toys
+behave the same way). As on the toys, RELEASE and SPECIALFOOD need an adult ("STILL
 CAN'T USE!" otherwise). A Paradise doesn't open its menus while its pet is
 sick or its field is full of poop: cure it at the cell zoom level and clean the
 field first.
