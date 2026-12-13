@@ -98,7 +98,7 @@ static const src_t SRC[] = {
   { 5, 0, 52, 0x65, 4 }, { 5, 1, 53, 0x65, 4 }, { 5, 2, 54, 0x65, 4 }, { 5, 3, 55, 0x65, 4 },
   { 6, 0, 56, 0x69, 0 }, { 6, 1, 57, 0x69, 0 }, { 6, 2, 58, 0x69, 0 },
   { 6, 3, 60, 0x69, 4 }, { 6, 4, 61, 0x69, 4 }, { 6, 5, 62, 0x69, 4 },
-  { 7, 0, 65, 0x6A, 4 }, { 7, 1, 64, 0x6A, 0 }, /* RTC, A/D */
+  { 7, 2, 65, 0x6A, 4 }, { 7, 1, 64, 0x6A, 0 }, /* RTC, A/D */
   { 8, 0, 68, 0x6B, 0 }, { 8, 1, 69, 0x6B, 4 }, { 8, 2, 70, 0x6C, 0 }, { 8, 3, 71, 0x6C, 4 },
 };
 
@@ -118,9 +118,9 @@ static void irq_check(void)
   int best = -1;
   unsigned bl = 0, i;
   if (l27) { l27_irq_check(); return; }
-  /* the RTC interrupt is a level from the RTC's own flag register */
-  if (s.io[0x190C] & 1) s.io[0x287] |= 1;
-  else s.io[0x287] &= (uint8_t)~1u;
+  /* the RTC interrupt is a level from the RTC's status register (0x1900 bit 0) */
+  if (s.io[0x1900] & 1) s.io[0x287] |= 4;
+  else s.io[0x287] &= (uint8_t)~4u;
   if (!(s.cpu.psr & S33_IE))
     return;
   for (i = 0; i < sizeof(SRC) / sizeof(SRC[0]); i++) {
@@ -437,6 +437,10 @@ static void rtc_write(unsigned o, uint32_t v)
 {
   unsigned y, mo, d, h, mi, se, wd;
   int64_t t;
+  if (o == 0x1900) { /* status: write 1 to clear */
+    s.io[o] &= (uint8_t)~v;
+    return;
+  }
   if (o < 0x1910 || o > 0x1924) {
     s.io[o] = (uint8_t)v; s.io[o + 1] = (uint8_t)(v >> 8);
     s.io[o + 2] = (uint8_t)(v >> 16); s.io[o + 3] = (uint8_t)(v >> 24);
@@ -461,8 +465,10 @@ static void rtc_advance(uint64_t cyc)
   while (s.rtc_frac >= CO_FCLK) {
     s.rtc_frac -= CO_FCLK;
     s.wall++;
+    /* 0x1904 bit 0 enables the periodic interrupt; 0x190C is the counter
+       hold/busy register, not a flag */
     if (s.io[0x1904] & 1)
-      s.io[0x190C] |= 1;
+      s.io[0x1900] |= 1;
   }
 }
 
