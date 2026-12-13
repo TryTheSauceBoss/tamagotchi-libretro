@@ -729,6 +729,7 @@ static int same_name_ci(const char *a, const char *b)
   return *a == *b;
 }
 
+static uint64_t pdz_wall(void);
 static int link_start(void)
 {
   char path[1100], name[512], *dot;
@@ -789,7 +790,7 @@ static int link_start(void)
   else
     snprintf(g.save_path2, sizeof(g.save_path2), "%s/%s.pdzsav", dir, name);
   if (read_file(g.save_path2, &save, &save_len)) {
-    if (pdz_restore(g.pdz2, save, save_len, g.keep_time ? (uint64_t)time(NULL) : 0))
+    if (pdz_restore(g.pdz2, save, save_len, g.keep_time ? pdz_wall() : 0))
       logf_(RETRO_LOG_INFO, "restored link partner save (%s)", g.save_path2);
     else
       logf_(RETRO_LOG_WARN, "link partner save not usable (%s)", g.save_path2);
@@ -803,7 +804,7 @@ static int link_start(void)
       if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = (char)(lower[i] - 'A' + 'a');
     pdz_set_jade_forest(g.pdz2, strstr(lower, "jade") || strstr(lower, "forest"));
   }
-  pdz_clock(g.pdz2, (uint64_t)time(NULL));
+  pdz_clock(g.pdz2, pdz_wall());
   g.saved_revision2 = pdz_flash_revision(g.pdz2);
   g.revision_changed_frame2 = 0;
   sz = pdz_frame_size(g.pdz2);
@@ -822,7 +823,7 @@ static void link_write_save(void)
 {
   size_t n;
   uint8_t *buf;
-  uint64_t now = (uint64_t)time(NULL);
+  uint64_t now = pdz_wall();
   if (!g.pdz2) return;
   n = pdz_save(g.pdz2, now, NULL, 0);
   buf = (uint8_t *)malloc(n);
@@ -915,11 +916,11 @@ static void pdz_start(uint32_t key, int has_key)
   }
 
   if (read_file(g.save_path, &save, &save_len)) {
-    if (pdz_restore(g.pdz, save, save_len, g.keep_time ? (uint64_t)time(NULL) : 0))
+    if (pdz_restore(g.pdz, save, save_len, g.keep_time ? pdz_wall() : 0))
       logf_(RETRO_LOG_INFO, "restored Paradise save (%s)", g.save_path);
     free(save);
   }
-  pdz_clock(g.pdz, (uint64_t)time(NULL));
+  pdz_clock(g.pdz, pdz_wall());
   g.saved_revision = pdz_flash_revision(g.pdz);
   g.phase_pdz = PDZ_RUNNING;
 
@@ -953,7 +954,7 @@ static void pdz_write_save(void)
 {
   size_t n;
   uint8_t *buf;
-  uint64_t now = (uint64_t)time(NULL);
+  uint64_t now = pdz_wall();
   if (!g.pdz)
     return;
   n = pdz_save(g.pdz, now, NULL, 0);
@@ -1060,16 +1061,23 @@ static void pdz_search_screen(uint64_t done)
 
 /* Wall clock for the running Paradise consoles. test/drive.c can move it
    forward (TAMA_TEST_CLOCK_SHIFT, seconds) to skip naps and nights. */
+static uint64_t pdz_frames;
 static uint64_t pdz_wall(void)
 {
   const char *shift = getenv("TAMA_TEST_CLOCK_SHIFT");
-  return (uint64_t)time(NULL) + (uint64_t)(shift ? atol(shift) : 0);
+  /* TAMA_TEST_VCLOCK: time follows emulated frames, not the host clock,
+     so a test driver that pauses between commands does not jump time. */
+  const char *vc = getenv("TAMA_TEST_VCLOCK");
+  uint64_t base = vc ? (uint64_t)atoll(vc) + pdz_frames / 60 : (uint64_t)time(NULL);
+  return base + (uint64_t)(shift ? atol(shift) : 0);
 }
 
 static void pdz_frame_run(void)
 {
   uint8_t mask = 0;
   int dir;
+
+  pdz_frames++;
 
   if (g.phase_pdz == PDZ_KEY_SEARCH) {
     uint32_t key = 0;
