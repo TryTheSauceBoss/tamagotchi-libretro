@@ -1672,7 +1672,7 @@ static void colour_link_begin(void)
   co_read_save_slot(1, g.save_path2);
   co_link_start();
   if (!co_is_linked()) {
-    osd("Link: the m!x can't link yet", 360);
+    osd("Link: the partner must be the same kind (m!x with m!x; iD, iD L, P's or 4U with each other)", 360);
     return;
   }
   g.co_linked = 1;

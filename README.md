@@ -153,7 +153,16 @@ fine) in `system/tamagotchi/link/`, turn the option on and reload. On both,
 pick the heart icon (the fifth), then B, the partner's model (iDL, or TAMA
 iDL on the P's) and an activity (PLAY, TAKE PHOTO...). Let one of them wait on STAND BY and press
 B on the other: it calls, the one on stand-by answers. Babies, sleeping or
-sick pets can't connect. The m!x can't link yet.
+sick pets can't connect.
+
+**m!x** links by infrared with another m!x (the same dump is fine). Put it in
+`system/tamagotchi/link/` on its own (an iD L dump there would be picked
+first), turn the option on and reload. On both, pick the heart icon (the
+fourth, つうしん・パスワード), then B, たまごっちm!x and the same activity
+(あそぶ play, うらない, アイテムこうかん swap items, プロポーズ propose). When
+both say つうしんたいき (stand by), press B on one of them. Tested with あそぶ:
+the bar fills, one pet goes out (おでかけちゅう) and the other hosts a game.
+The pets must be awake.
 
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can

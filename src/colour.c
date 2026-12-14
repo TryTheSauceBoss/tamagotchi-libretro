@@ -362,6 +362,11 @@ static int l27_req(unsigned v)
     return ((s.io[0x1305] & 1) && (s.io[0x1304] & 0x10)) || ((s.io[0x1305] & 2) && (s.io[0x1304] & 0x20));
   case 38:
     return (s.io[0x2000] & 1) && (s.io[0x2001] & 1);
+  case 34: {
+    unsigned st = s.io[0xE10], ctl = s.io[0xE14];
+    return ((ctl & 0x10) && (st & 1)) || ((ctl & 0x20) && (st & ((ctl & 2) ? 8 : 2))) ||
+           ((ctl & 0x40) && (st & 0x70));
+  }
   case 16: case 17:
     return (s.io[0x34A + (v - 16)] & s.io[0x348 + (v - 16)] & 0xF) != 0;
   case 18: case 19:
@@ -743,6 +748,73 @@ static void sif_advance(void)
   }
 }
 
+/* m!x (S1C33L27): the UART at 0xE10 in IrDA mode is the infrared port.     */
+/*   E10 status (bit0 TDBE, bit1 RDRY, bit2 TRBS, bit3 RD2B, bits4-6 errors), */
+/*   E11 TXD, E12 RXD, E13 mode, E14 control (bit0 RXEN, bit1 RBFI, bit4     */
+/*   TIEN, bit5 RIEN, bit6 REIEN), E15 IrDA.  Interrupt vector 34.  Its baud */
+/*   clock is T8F Ch.5 (16 underflows a bit).  The receiver pin is also P00, */
+/*   whose port interrupt (FPK0) wakes a console waiting on STAND BY.         */
+#define L27_BYTE (10u * 16u * ((unsigned)s.io[T8F(5) + 2] + 1u) << (s.io[T8F(5)] & 15))
+static uint8_t l27_rx_[2][2];
+static unsigned l27_rxn_[2];
+
+static void l27_uart_write(uint8_t v)
+{
+  if (sif_log < 0) sif_log = getenv("CO_SIFLOG") ? atoi(getenv("CO_SIFLOG")) : 0;
+  if (sif_log) fprintf(stderr, "UART %d tx %02X t=%.4f\n", cur, v, (double)link_time() / CO_FCLK);
+  sif_byte_[cur] = v;
+  sif_due_[cur] = s.now + L27_BYTE;
+  if (co_linked) {
+    ir_from[cur] = link_time();
+    ir_to[cur] = ir_from[cur] + L27_BYTE;
+  }
+  s.io[0xE10] = (uint8_t)((s.io[0xE10] & ~1u) | 4u);
+}
+
+static void l27_uart_rx(uint8_t v)
+{
+  s.io[0x34A] |= 1; /* P00 edge: light arriving */
+  if (!(s.io[0xE14] & 1))
+    return;
+  if (l27_rxn_[cur] >= 2)
+    s.io[0xE10] |= 0x10; /* overrun */
+  else
+    l27_rx_[cur][l27_rxn_[cur]++] = v;
+  s.io[0xE10] = (uint8_t)((s.io[0xE10] & ~0x0Au) | 2u | (l27_rxn_[cur] > 1 ? 8u : 0u));
+  if (sif_log) fprintf(stderr, "UART %d rx %02X t=%.4f\n", cur, v, (double)link_time() / CO_FCLK);
+}
+
+static uint8_t l27_uart_read(void)
+{
+  uint8_t v = l27_rx_[cur][0];
+  if (l27_rxn_[cur]) {
+    l27_rx_[cur][0] = l27_rx_[cur][1];
+    l27_rxn_[cur]--;
+  }
+  s.io[0xE10] = (uint8_t)((s.io[0xE10] & ~0x0Au) | (l27_rxn_[cur] ? 2u : 0u));
+  return v;
+}
+
+static void l27_uart_advance(void)
+{
+  if (sif_due_[cur] && s.now >= sif_due_[cur]) {
+    sif_due_[cur] = 0;
+    s.io[0xE10] = (uint8_t)((s.io[0xE10] & ~4u) | 1u);
+    if (co_linked) {
+      unsigned o = cur ^ 1, w = q_w[o];
+      if (((w + 1) & (SIF_Q - 1)) != q_r[o]) {
+        q_t[o][w] = link_time();
+        q_b[o][w] = sif_byte_[cur];
+        q_w[o] = (w + 1) & (SIF_Q - 1);
+      }
+    }
+  }
+  while (co_linked && q_r[cur] != q_w[cur] && q_t[cur][q_r[cur]] <= link_time()) {
+    l27_uart_rx(q_b[cur][q_r[cur]]);
+    q_r[cur] = (q_r[cur] + 1) & (SIF_Q - 1);
+  }
+}
+
 /* I/O access histogram (CO_IOHIST=1), printed when the model is unloaded; used
    to find which registers a feature touches. */
 static uint32_t io_hist[IO_SIZE][2];
@@ -793,6 +865,7 @@ static uint32_t io_read(uint32_t o, int size)
     }
   }
   if (l27 && o == 0xA03) return s.io[o] & ~0x2u; /* RTC never busy */
+  if (l27 && o == 0xE12) return l27_uart_read();
   if (l27 && (o == 0x1300 || o == 0x1301)) s.io[0x1305] &= (uint8_t)~1u; /* reading the result clears ADCF */
   if (!l27 && o == 0xB11)
     s.io[0xB12] &= (uint8_t)~1u; /* reading the byte empties the buffer */
@@ -814,6 +887,15 @@ static uint32_t io_read(uint32_t o, int size)
 
 static void l27_io_write(uint32_t o, uint32_t v, int size)
 {
+  if (o == 0xE11) {
+    l27_uart_write((uint8_t)v);
+    return;
+  }
+  if (o == 0xE10) {
+    s.io[0xE10] &= (uint8_t)~(v & 0x70u); /* errors clear when written 1 */
+    return;
+  }
+
   int i;
   for (i = 0; i < size; i++) {
     unsigned a = o + (unsigned)i;
@@ -1225,7 +1307,7 @@ void co_link_start(void)
   link_clock = 0;
   q_r[0] = q_w[0] = q_r[1] = q_w[1] = 0;
   ir_from[0] = ir_from[1] = ir_to[0] = ir_to[1] = 0;
-  co_linked = flash_[0] && flash_[1] && !l27_[0] && !l27_[1];
+  co_linked = flash_[0] && flash_[1] && l27_[0] == l27_[1];
 }
 
 int co_is_linked(void)
@@ -1270,6 +1352,8 @@ void co_reset(void)
   bind_cpu();
   snd_r = snd_w = 0;
   sif_reset();
+  s.io[0xE10] = 1; /* m!x UART: transmit buffer empty */
+  l27_rxn_[cur] = 0;
   s33_reset(&s.cpu, boot_ttbr);
 }
 
@@ -1381,7 +1465,7 @@ static void co_run_to(uint64_t end)
     if (l27) l27_advance(c); else t16_advance(c);
     snd_advance();
     rtc_advance(c);
-    if (!l27) sif_advance();
+    if (!l27) sif_advance(); else l27_uart_advance();
     irq_check();
     if (s.cpu.halted && !(s.cpu.psr & S33_IE))
       s.cpu.halted = 0;
