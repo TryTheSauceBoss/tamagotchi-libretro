@@ -102,6 +102,7 @@ static struct {
   uint64_t cn_catchup2; /* the same for the infrared partner */
   int cn_linked;        /* a second Connection is running beside the first */
   int co_linked;        /* the same for the colour models */
+  int mt_linked;        /* and for the Meets / On */
   double cn_phase;
 
   /* paradise */
@@ -635,6 +636,8 @@ static long file_size_of(const char *path)
 }
 
 static int find_partner_range(char *out, size_t n, long lo, long hi);
+/* when set, a partner ROM must also pass this check */
+static int (*partner_filter)(const char *path);
 static int find_partner_sized(char *out, size_t n, long want)
 {
   return find_partner_range(out, n, want, want);
@@ -667,7 +670,7 @@ static int find_partner_range(char *out, size_t n, long lo, long hi)
         char full[1400];
         snprintf(full, sizeof(full), "%s/%s", dir, fd.cFileName);
         long sz = lo ? file_size_of(full) : 0;
-        if (!lo || (sz >= lo && sz <= hi))
+        if ((!lo || (sz >= lo && sz <= hi)) && (!partner_filter || partner_filter(full)))
           snprintf(best, sizeof(best), "%s", fd.cFileName);
       }
     } while (FindNextFileA(h, &fd));
@@ -683,7 +686,7 @@ static int find_partner_range(char *out, size_t n, long lo, long hi)
         char full[1400];
         snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
         long sz = lo ? file_size_of(full) : 0;
-        if (!lo || (sz >= lo && sz <= hi))
+        if ((!lo || (sz >= lo && sz <= hi)) && (!partner_filter || partner_filter(full)))
           snprintf(best, sizeof(best), "%s", e->d_name);
       }
     closedir(d);
@@ -1771,24 +1774,100 @@ static void colour_frame(void)
 /* ------------------------------------------------------------------------- */
 /* Tamagotchi Meets / On (GeneralPlus ARM)                                   */
 
+static void mt_write_save_slot(int which, const char *path)
+{
+  size_t n;
+  uint8_t *buf;
+  mt_select(which);
+  n = mt_save_size();
+  if (n > 20 + 8 + 256 && (buf = (uint8_t *)malloc(n)) != NULL) {
+    mt_save(buf);
+    write_file(path, buf, n);
+    free(buf);
+  }
+  mt_select(0);
+}
+
 static void mt_write_save(void)
 {
-  size_t n = mt_save_size();
-  uint8_t *buf;
-  if (n <= 20 + 8 + 256)
+  mt_write_save_slot(0, g.save_path);
+  if (g.mt_linked)
+    mt_write_save_slot(1, g.save_path2);
+}
+
+static void mt_read_save_slot(int which, const char *path)
+{
+  uint8_t *buf = NULL;
+  size_t blen = 0;
+  mt_select(which);
+  if (read_file(path, &buf, &blen)) {
+    if (mt_load_save(buf, blen)) {
+      mt_reset();
+      logf_(RETRO_LOG_INFO, "restored Meets/On save (%s)", path);
+    }
+    free(buf);
+  }
+  mt_set_wall((int64_t)local_now());
+  mt_select(0);
+}
+
+static int meets_partner_ok(const char *path)
+{
+  uint8_t *data = NULL;
+  size_t len = 0;
+  int ok;
+  if (!read_file(path, &data, &len)) return 0;
+  ok = mt_probe(data, len);
+  free(data);
+  return ok;
+}
+
+/* Infrared link: a second Meets / On from system/tamagotchi/link/ */
+static void meets_link_begin(void)
+{
+  char path[1100], name[512], mine[512], *dot;
+  const char *dir = NULL;
+  uint8_t *data = NULL;
+  size_t len = 0;
+  int found;
+  partner_filter = meets_partner_ok;
+  found = find_partner_range(path, sizeof(path), 2 * 1024 * 1024, 16 * 1024 * 1024);
+  partner_filter = NULL;
+  if (!found) {
+    osd("Link: put the partner's Meets / On firmware in system/tamagotchi/link/", 360);
     return;
-  buf = (uint8_t *)malloc(n);
-  if (!buf)
+  }
+  if (!read_file(path, &data, &len)) return;
+  if (!mt_partner_init(data, len)) {
+    free(data);
     return;
-  mt_save(buf);
-  write_file(g.save_path, buf, n);
-  free(buf);
+  }
+  free(data);
+  snprintf(name, sizeof(name), "%s", base_name(path));
+  dot = strrchr(name, '.');
+  if (dot) *dot = 0;
+  snprintf(mine, sizeof(mine), "%s", base_name(g.content_path));
+  dot = strrchr(mine, '.');
+  if (dot) *dot = 0;
+  if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir || !*dir)
+    dir = g.system_dir[0] ? g.system_dir : ".";
+  snprintf(g.save_path2, sizeof(g.save_path2), same_name_ci(mine, name) ? "%s/%s.link.mtsav" : "%s/%s.mtsav", dir, name);
+  mt_read_save_slot(1, g.save_path2);
+  mt_link_start();
+  g.mt_linked = 1;
+  g.focus = 0;
+  g.w = 2 * MT_LCD_W + CO_GAP;
+  g.h = MT_LCD_H + CO_BAR;
+  {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "Linked with %s by infrared. Select switches which one the buttons control", name);
+    osd(msg, 420);
+  }
 }
 
 static int meets_load(const uint8_t *data, size_t len)
 {
-  uint8_t *buf = NULL;
-  size_t blen = 0;
+  mt_select(0);
   if (!mt_probe(data, len) || !mt_init(data, len))
     return 0;
   g.be = BE_MEETS;
@@ -1796,14 +1875,10 @@ static int meets_load(const uint8_t *data, size_t len)
   g.w = MT_LCD_W;
   g.h = MT_LCD_H;
   make_save_path("mtsav");
-  if (read_file(g.save_path, &buf, &blen)) {
-    if (mt_load_save(buf, blen)) {
-      mt_reset();
-      logf_(RETRO_LOG_INFO, "restored Meets/On save (%s)", g.save_path);
-    }
-    free(buf);
-  }
-  mt_set_wall((int64_t)local_now());
+  mt_read_save_slot(0, g.save_path);
+  g.mt_linked = 0;
+  if (g.link_opt)
+    meets_link_begin();
   return 1;
 }
 
@@ -1814,21 +1889,63 @@ static void meets_frame(void)
   if (joy(RETRO_DEVICE_ID_JOYPAD_Y) || joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) mask |= 1;
   if (joy(RETRO_DEVICE_ID_JOYPAD_B) || joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) mask |= 2;
   if (joy(RETRO_DEVICE_ID_JOYPAD_A) || joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) mask |= 4;
-  mt_set_buttons(mask);
-  mt_run_frame();
-  {
-    int16_t mono[AUDIO_FRAME];
-    mt_audio(mono, AUDIO_FRAME, AUDIO_RATE);
-    for (i = 0; i < AUDIO_FRAME; i++)
-      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  if (!g.mt_linked) {
+    mt_set_buttons(mask);
+    mt_run_frame();
+    {
+      int16_t mono[AUDIO_FRAME];
+      mt_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+      for (i = 0; i < AUDIO_FRAME; i++)
+        g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+    }
+    src = mt_frame();
+    for (i = 0; i < MT_LCD_W * MT_LCD_H; i++)
+      g.fb[i] = src[i];
+  } else {
+    int sel = joy(RETRO_DEVICE_ID_JOYPAD_SELECT), k;
+    unsigned x, y;
+    uint16_t on = rgb(0xFF, 0x8C, 0xD8), off = rgb(0x40, 0x40, 0x50);
+    int16_t m1[AUDIO_FRAME], m2[AUDIO_FRAME];
+    if (sel && !g.prev_select)
+      g.focus ^= 1;
+    g.prev_select = sel;
+    for (k = 0; k < 2; k++) {
+      mt_select(k);
+      mt_set_buttons(g.focus == k ? mask : 0);
+    }
+    mt_run_pair();
+    mt_select(0);
+    mt_audio(m1, AUDIO_FRAME, AUDIO_RATE);
+    mt_select(1);
+    mt_audio(m2, AUDIO_FRAME, AUDIO_RATE);
+    mt_select(0);
+    for (i = 0; i < AUDIO_FRAME; i++) {
+      int l = m1[i] + m2[i] / 3, r = m2[i] + m1[i] / 3;
+      g.audio[2 * i] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+      g.audio[2 * i + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+    for (i = 0; i < g.w * g.h; i++)
+      g.fb[i] = rgb(0x20, 0x20, 0x28);
+    for (k = 0; k < 2; k++) {
+      unsigned ox = k ? MT_LCD_W + CO_GAP : 0;
+      mt_select(k);
+      src = mt_frame();
+      for (y = 0; y < MT_LCD_H; y++)
+        memcpy(&g.fb[y * g.w + ox], &src[y * MT_LCD_W], MT_LCD_W * 2);
+      for (y = MT_LCD_H + 1; y < g.h; y++)
+        for (x = 0; x < MT_LCD_W; x++)
+          g.fb[y * g.w + ox + x] = g.focus == k ? on : off;
+    }
+    mt_select(0);
   }
-  src = mt_frame();
-  for (i = 0; i < MT_LCD_W * MT_LCD_H; i++)
-    g.fb[i] = src[i];
   /* the game rewrites its save sector often; write the file at most every 30 s */
-  if (mt_save_dirty() && g.frames - g.last_save_frame >= 30 * FPS) {
-    g.last_save_frame = g.frames;
-    mt_write_save();
+  if (g.frames - g.last_save_frame >= 30 * FPS) {
+    int dirty = mt_save_dirty();
+    if (g.mt_linked) { mt_select(1); dirty |= mt_save_dirty(); mt_select(0); }
+    if (dirty) {
+      g.last_save_frame = g.frames;
+      mt_write_save();
+    }
   }
 }
 
@@ -2212,6 +2329,10 @@ void retro_unload_game(void)
     g.co_linked = 0;
   } else if (g.be == BE_MEETS) {
     mt_write_save();
+    if (g.mt_linked)
+      mt_link_stop();
+    g.mt_linked = 0;
+    mt_select(0);
     mt_deinit();
   } else if (g.be == BE_SMART) {
     sm_write_save();

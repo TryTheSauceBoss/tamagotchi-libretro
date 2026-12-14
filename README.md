@@ -52,6 +52,8 @@ RetroArch/
     ├── <partner rom>.cnv                   (a linked Connection's own save)
     ├── <partner rom>.colsav                (a linked iD / iD L / P's / 4U's own save)
     ├── <rom name>.link.colsav              (the same, when both are the same ROM)
+    ├── <partner rom>.mtsav                 (a linked Meets / On's own save)
+    ├── <rom name>.link.mtsav               (the same, when both are the same ROM)
     └── <rom name>.link.cnv                 (a linked Connection, when both are the same ROM)
 
 ROMs/Tamagotchi/                            (anywhere you like)
@@ -84,7 +86,7 @@ containing the 8 hex digits, e.g. `5aaf34fb`.
 The dumps carry a "low battery" flag from when they were read; the core clears
 it, as if you put a fresh battery in.
 
-## Linking two consoles (Paradise playdates, gifts, My Lab, Connection infrared)
+## Linking two consoles (Paradise playdates, gifts, My Lab, Connection, colour and Meets / On infrared)
 
 The core can run a second Paradise or a My Lab next to the first, with their
 prongs connected, so playdates (and breeding), gifts and downloads work like
@@ -138,6 +140,17 @@ behave the same way). As on the toys, RELEASE and SPECIALFOOD need an adult ("ST
 CAN'T USE!" otherwise). A Paradise doesn't open its menus while its pet is
 sick or its field is full of poop: cure it at the cell zoom level and clean the
 field first.
+
+**Meets / On** link by infrared too. Put a second Meets / On firmware (8 MB
+`fw_tg18_*.bin`; the same file is fine) in `system/tamagotchi/link/`, turn
+the option on and reload. On both consoles open CONNECTION (the heart icon,
+the fourth one: press A, RetroPad Y, four times), pick TAMAGOTCHI and then the
+same activity (PLAYDATE, GIFT, MARRY). When both say WAITING, press B on one
+of them. The transfer takes about ten seconds, then the visit plays out: one
+pet goes over ("I'M OUT") and comes back home afterwards. PLAYDATE was tested
+between two Wonder Garden Ons; MARRY needs two adults of opposite sex.
+The partner keeps its own save, `<partner rom>.mtsav`, or
+`<rom name>.link.mtsav` when both are the same file.
 
 **Connection** links by infrared, like two toys pointed at each other. Put a
 second Connection ROM (512 KB, the same dump is fine) in
