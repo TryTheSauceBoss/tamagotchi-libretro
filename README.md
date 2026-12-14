@@ -179,9 +179,15 @@ below the screen.
 |---|---|
 | Y / X | Touch upper left / upper right (the arrows) |
 | B / A | Touch lower left / lower right (usually SET / GO BACK) |
-| d-pad | Swipe (left/right along the top, up/down down the left side) |
+| d-pad left / right | Swipe along the top (right: the clock) |
+| d-pad up | Swipe up the right side: the second page of the menu (wardrobe, apps, going out, CONNECTION) |
+| d-pad down | Swipe down the right side |
 | Touch screen / mouse | Touch that corner |
-| Start, Select, L or R | Home button (also wakes the screen) |
+| Start, Select, L or R | Home button (opens the menu; also wakes the screen) |
+
+From the room, Start opens the menu's first page; d-pad up turns to the
+second. A touch is held for at least 12 frames, because the Smart scans its
+pads in turn and would miss a quicker one.
 
 A Smart dump whose boot checksum doesn't match won't start (the core tells
 you). The Niziu dump that circulates is one: it is missing 4 bytes in every

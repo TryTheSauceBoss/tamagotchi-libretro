@@ -18,6 +18,7 @@
 #include "gpl_spu.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #define CLK 48000000ull
 #define VB_CYC (CLK / 60)
@@ -371,7 +372,17 @@ static uint8_t fifo_pop(void)
 /* ------------------------------------------------------------------------- */
 /* memory                                                                     */
 
+static uint16_t io_read_(uint32_t a);
 static uint16_t io_read(uint32_t a)
+{
+  uint16_t v = io_read_(a);
+#ifdef SM_DEBUG
+  if (getenv("SMIO")) fprintf(stderr, "R %04X -> %04X pc=%06X\n", a, v, (unsigned)unsp_pc(&M.cpu));
+#endif
+  return v;
+}
+
+static uint16_t io_read_(uint32_t a)
 {
   if (a >= 0x7B80 && a < 0x7BC0) return spu_ctrl_r(&S.spu, a - 0x7B80);
   if (a >= 0x7C00 && a < 0x7D00) return spu_ch_r(&S.spu, a - 0x7C00);
@@ -392,8 +403,12 @@ static uint16_t io_read(uint32_t a)
   case 0x707C: return 0x8000;
   case 0x7AC5: return S.cts_flag;
   case 0x7AC9: {
+    /* channels 8-11 sense the lower right, upper right, upper left and lower
+       left pads (S.touch: bit0 upper left, 1 upper right, 2 lower right,
+       3 lower left) */
+    static const int pad[4] = { 2, 1, 0, 3 };
     int ch = (S.io[0xAC1] & 0xf) - 8;
-    return (uint16_t)(CTS_BASE + ((ch >= 0 && ch < 4 && (S.touch >> ch & 1)) ? CTS_TOUCH : 0));
+    return (uint16_t)(CTS_BASE + ((ch >= 0 && ch < 4 && (S.touch >> pad[ch] & 1)) ? CTS_TOUCH : 0));
   }
   case 0x7880: return v & ~1u;                              /* port A0 held low: the firmware counts pulses here */
   case 0x7868:                                              /* home button, active low */
@@ -428,6 +443,9 @@ static uint16_t io_read(uint32_t a)
 static void io_write(uint32_t a, uint16_t v)
 {
   int n;
+#ifdef SM_DEBUG
+  if (getenv("SMIO")) fprintf(stderr, "W %04X <- %04X pc=%06X\n", a, v, (unsigned)unsp_pc(&M.cpu));
+#endif
   uint16_t old = S.io[a - 0x7000];
   S.io[a - 0x7000] = v;
   if (a >= 0x7B80 && a < 0x7BC0) { spu_ctrl_w(&S.spu, a - 0x7B80, v); return; }
@@ -853,7 +871,7 @@ int sm_state_load(const uint8_t *in, size_t len)
   memcpy(&S, in, sizeof(S)); in += sizeof(S);
   memcpy(&c, in, sizeof(c)); in += sizeof(c);
   memcpy(&used, in, 4); in += 4;
-  c.rd = rd; c.wr = wr; c.user = NULL; c.irq_vector = NULL;
+  c.rd = rd; c.wr = wr; c.vec = vector; c.trace = NULL; c.user = NULL; c.irq_vector = NULL;
   M.cpu = c;
   memcpy(M.flash, M.rom, M.flen);
   for (i = 0; i < NSECT && k < used; i++) {
@@ -865,3 +883,6 @@ int sm_state_load(const uint8_t *in, size_t len)
   M.save_dirty = 1;
   return 1;
 }
+
+/* test hook: a RAM word */
+uint16_t sm_test_peek(uint32_t a) { return a < RAMW ? S.ram[a] : 0; }

@@ -19,6 +19,7 @@ void sm_set_wall(int64_t local_epoch);
  * home: the one real button */
 void sm_set_input(unsigned touch, int home);
 void sm_run_frame(void);
+uint16_t sm_test_peek(uint32_t a); /* test hook */
 const uint16_t *sm_frame(void); /* RGB565 128x128 */
 void sm_audio(int16_t *out, int n, int rate);
 
