@@ -55,7 +55,10 @@ typedef struct {
   uint32_t pmu_init;
 } mt_state_t;
 
-static struct {
+#define UQ 256
+typedef struct { uint64_t due; uint8_t b; } uq_t;
+
+typedef struct {
   mt_state_t s;
   arm9_t cpu;
   uint8_t *sdram, *sram, *flash, *rom;
@@ -73,8 +76,18 @@ static struct {
   uint32_t cur_f;
   double phase;
   int save_dirty;
-} M;
+  /* infrared UART (C0060000); link state, not saved in states */
+  uint8_t rx[64];
+  int rx_n, rx_r;
+  uq_t q[UQ];       /* bytes on their way from the partner, by link time */
+  int q_n, q_r;
+  uint64_t tx_free; /* link time when the transmitter is idle again */
+  uint64_t link_base;
+} mt_t;
 
+static mt_t mt_[2];
+static int mt_cur, mt_linked;
+#define M (mt_[mt_cur])
 #define S M.s
 
 /* ------------------------------------------------------------------------- */
@@ -131,11 +144,13 @@ static void timers_run(void)
 }
 
 static uint64_t rtc_next(void);
+static uint64_t uart_next(void);
 static uint64_t next_event(void)
 {
   uint64_t best = S.next_vb;
   int n;
   if (rtc_next() < best) best = rtc_next();
+  if (uart_next() < best) best = uart_next();
   for (n = 0; n < 6; n++) {
     uint64_t per, t;
     if (!(io_get(0xC0020000 + 32 * n) & 0x2000)) continue;
@@ -144,6 +159,94 @@ static uint64_t next_event(void)
     if (t < best) best = t;
   }
   return best;
+}
+
+/* ------------------------------------------------------------------------- */
+/* infrared UART (C0060000), worked out from the firmware's IR driver:      */
+/*   +0 data, +4 RX error flags, +8 control (bit15 RX interrupt, bit14 TX    */
+/*   interrupt, bit13 RX timeout interrupt, bits 5-6 word length), +C baud    */
+/*   divisor (96 MHz / divisor: 0x341 = 115200 baud), +10 status (bit3 busy,     */
+/*   bit4 RX FIFO empty, bit5 TX FIFO full, bit7 transmitter empty, bit14 TX  */
+/*   FIFO below its trigger level, bit15 / bit13 RX interrupts), IRQ 14.      */
+/*   Two linked consoles pass bytes to each other by link time.               */
+
+static uint64_t link_now(void) { return M.cpu.cycles - M.link_base; }
+
+static uint64_t uart_byte_cycles(void)
+{
+  uint32_t div = io_get(0xC006000C) & 0xFFFF;
+  if (!div) div = 0x341;
+  return (uint64_t)div * 10u * MT_CLK / 96000000u;
+}
+
+/* bytes written but not yet on the air (the one being sent not counted) */
+static uint32_t uart_tx_count(void)
+{
+  uint64_t now = link_now(), bc = uart_byte_cycles();
+  if (M.tx_free <= now) return 0;
+  return (uint32_t)((M.tx_free - now + bc - 1) / bc) - 1;
+}
+
+static uint32_t uart_status(void)
+{
+  uint32_t v = 0, ctl = io_get(0xC0060008), n = uart_tx_count();
+  if (M.tx_free <= link_now()) v |= 0x80;
+  else v |= 0x08;
+  if (n >= 16) v |= 0x20;
+  if (n < 8) v |= 0x4000;
+  if (!M.rx_n) v |= 0x10;
+  else {
+    if (ctl & 0x8000) v |= 0x8000;
+    if (ctl & 0x2000) v |= 0x2000;
+  }
+  return v;
+}
+
+static uint8_t uart_read(void)
+{
+  uint8_t b;
+  if (!M.rx_n) return 0;
+  b = M.rx[M.rx_r];
+  M.rx_r = (M.rx_r + 1) & 63;
+  M.rx_n--;
+  return b;
+}
+
+static void uart_write(uint8_t b)
+{
+  mt_t *o;
+  uint64_t due;
+  if (!mt_linked) return;
+  due = link_now() > M.tx_free ? link_now() : M.tx_free;
+  due += uart_byte_cycles();
+  M.tx_free = due;
+  o = &mt_[mt_cur ^ 1];
+  if (o->q_n < UQ) {
+    o->q[(o->q_r + o->q_n) % UQ].due = due;
+    o->q[(o->q_r + o->q_n) % UQ].b = b;
+    o->q_n++;
+  }
+#ifdef MT_DEBUG
+  if (getenv("MTIR")) fprintf(stderr, "IR%d tx %02X t=%llu\n", mt_cur, b, (unsigned long long)due);
+#endif
+}
+
+/* hand over the partner's bytes whose time has come */
+static void uart_poll(void)
+{
+  while (M.q_n && M.q[M.q_r].due <= link_now()) {
+    if (M.rx_n < 64) {
+      M.rx[(M.rx_r + M.rx_n) & 63] = M.q[M.q_r].b;
+      M.rx_n++;
+    }
+    M.q_r = (M.q_r + 1) % UQ;
+    M.q_n--;
+  }
+}
+
+static uint64_t uart_next(void)
+{
+  return M.q_n ? M.q[M.q_r].due + M.link_base : ~0ull;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -161,6 +264,12 @@ static void irq_update(void)
   if (S.pmu[0x40] & S.pmu[0x50]) S.irq_pend |= 1u << 2;                /* IRQ 3 PMU */
   if (any) S.irq_pend |= 1u << 7;                                       /* IRQ 8 timers */
   if (S.adc_cnt && (io_get(0xC00C000C) & 0x4000)) S.irq_pend |= 1u << 14; /* IRQ 15 ADC fifo */
+  S.irq_pend &= ~(1u << 13);
+  {
+    uint32_t us = uart_status(), uc = io_get(0xC0060008);
+    if ((us & uc & 0xA000) || (us & uc & 0x4000))
+      S.irq_pend |= 1u << 13;                                           /* IRQ 14 IR UART */
+  }
   if (S.ppu_stat & io_get(0xD0500188)) S.irq_pend |= 1u << 26;           /* IRQ 27 TFT */
   if ((io_get(0xC00C0004) & 0xC000) == 0xC000) S.irq_pend |= 1u << 28;   /* IRQ 29 ADC */
 }
@@ -347,6 +456,8 @@ static uint32_t io_read(uint32_t a)
   case 0xC0040008: return rtc_secs() / 3600;
   case 0xC004005C: return 0;
   case 0xC0040054: return S.rtc_stat;
+  case 0xC0060000: return uart_read();
+  case 0xC0060010: return uart_status();
   case 0xC0000020:
     return (io_get(a) & ~0xE0u) | (S.keys & 0xE0);
   case 0xC0150004: return io_get(a) & ~8u;
@@ -387,6 +498,7 @@ static void buzzer_update(void)
 
 static void io_written(uint32_t a, uint32_t v, uint32_t old)
 {
+  if (a == 0xC0060000) { uart_write((uint8_t)v); return; }
   if (a >= 0xC0040000 && a <= 0xC0040008) { rtc_set_field((int)((a - 0xC0040000) / 4), v); return; }
   if (a == 0xC0040054) { S.rtc_stat &= ~v; io_set(a, 0); return; }
   if (a >= 0xC0020080 && a < 0xC0020090) {
@@ -507,6 +619,8 @@ static void boot(void)
   S.spi_cs = S.spi_cmd = S.spi_rx = 0;
   S.spi_n = S.spi_addr = 0;
   S.off = 0;
+  M.rx_n = M.rx_r = M.q_n = M.q_r = 0;
+  M.tx_free = 0;
   memset(M.sdram, 0, SDRAM_SIZE);
   memset(M.sram, 0, SRAM_SIZE);
   memcpy(M.sdram, M.flash, M.flen);
@@ -575,7 +689,10 @@ static void vblank(void)
     M.fb[i] = (uint16_t)(p[2 * i] | p[2 * i + 1] << 8);
 }
 
-void mt_run_frame(void)
+static void run_until(uint64_t end);
+
+/* start a frame; returns 0 when the console is asleep (frame already done) */
+static int frame_begin(void)
 {
   M.frame_start = S.next_vb - VB_CYCLES;
   M.ev_start_f = M.cur_f;
@@ -590,12 +707,22 @@ void mt_run_frame(void)
     M.cur_f = 0;
     if (S.keys || (S.pmu[0x40] & S.pmu[0x50]))
       boot();
-    return;
+    return 0;
   }
+  return 1;
+}
+
+void mt_run_frame(void)
+{
+  if (frame_begin())
+    run_until(S.next_vb);
+}
+
+static void run_until(uint64_t end)
+{
 #ifdef MT_DEBUG
   if (getenv("MTPC")) fprintf(stderr, "frame pc=%08X cpsr=%X cyc=%llu pend=%X mask=%X\n", M.cpu.r[15], M.cpu.cpsr, (unsigned long long)M.cpu.cycles, S.irq_pend, io_get(0xD0100030));
 #endif
-  uint64_t end = S.next_vb;
   while (M.cpu.cycles < end && !S.off) {
     int k;
     for (k = 0; k < 16; k++) {
@@ -607,6 +734,7 @@ void mt_run_frame(void)
         timers_run();
         if (irq_number()) break;
         t = next_event();
+        if (t > end) t = end;
         if (t > M.cpu.cycles) M.cpu.cycles = t;
         break;
         }
@@ -634,6 +762,7 @@ void mt_run_frame(void)
       arm9_step(&M.cpu);
     }
     timers_run();
+    if (M.q_n) uart_poll();
     if (M.cpu.cycles >= rtc_next()) rtc_run();
     if (M.cpu.cycles >= S.next_vb) {
       S.next_vb += VB_CYCLES;
@@ -645,6 +774,7 @@ void mt_run_frame(void)
       arm9_irq(&M.cpu);
     } else if (M.cpu.halted) {
       uint64_t t = next_event();
+      if (t > end) t = end;
       if (t > M.cpu.cycles) M.cpu.cycles = t;
     }
   }
@@ -822,4 +952,69 @@ int mt_state_load(const uint8_t *in, size_t len)
   S.idle_pc = find_idle();
   M.save_dirty = 1;
   return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* two consoles linked by infrared                                            */
+
+void mt_select(int which) { mt_cur = which ? 1 : 0; }
+
+int mt_partner_init(const uint8_t *data, size_t len)
+{
+  int ok;
+  mt_cur = 1;
+  ok = mt_probe(data, len) && mt_init(data, len);
+  mt_cur = 0;
+  return ok;
+}
+
+void mt_link_start(void)
+{
+  if (!mt_[0].sdram || !mt_[1].sdram) return;
+  mt_[0].link_base = mt_[0].cpu.cycles;
+  mt_[1].link_base = mt_[1].cpu.cycles;
+  mt_[0].q_n = mt_[1].q_n = 0;
+  mt_[0].tx_free = mt_[1].tx_free = 0;
+  mt_linked = 1;
+}
+
+void mt_link_stop(void)
+{
+  mt_linked = 0;
+  mt_cur = 1;
+  mt_deinit();
+  mt_cur = 0;
+}
+
+int mt_is_linked(void) { return mt_linked; }
+
+/* one 1/60 s frame on both consoles, in short slices so the infrared bytes
+   arrive close to when they were sent */
+#define LINK_SLICE 2000u
+void mt_run_pair(void)
+{
+  int awake[2], k;
+  uint64_t start[2], t;
+  for (k = 0; k < 2; k++) {
+    mt_cur = k;
+    awake[k] = frame_begin();
+    start[k] = S.next_vb - VB_CYCLES;
+    if (!awake[k]) {
+      /* asleep: drop what the partner sends, keep link time moving */
+      M.q_n = 0;
+    }
+  }
+  for (t = LINK_SLICE; ; t += LINK_SLICE) {
+    if (t > VB_CYCLES) t = VB_CYCLES;
+    for (k = 0; k < 2; k++) {
+      mt_cur = k;
+      if (awake[k] && !S.off) {
+        uint64_t end = start[k] + t;
+        if (end > S.next_vb) end = S.next_vb;
+        run_until(end);
+      }
+    }
+    if (t >= VB_CYCLES) break;
+  }
+  mt_cur = 0;
 }
