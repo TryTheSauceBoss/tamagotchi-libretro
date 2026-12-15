@@ -1684,7 +1684,7 @@ static void colour_link_begin(void)
   g.h = CO_LCD_H + CO_BAR;
   {
     char msg[200];
-    snprintf(msg, sizeof(msg), "Linked with %s by infrared. Select switches which one the buttons control", name);
+    snprintf(msg, sizeof(msg), "Linked with %s (infrared, or NFC between 4Us). Select switches which one the buttons control", name);
     osd(msg, 420);
   }
 }
@@ -2491,7 +2491,7 @@ bool retro_unserialize(const void *data, size_t size)
     return size >= retro_serialize_size() && !memcmp(data, "TAMAMT01", 8)
         && mt_state_load((const uint8_t *)data + 8, size - 8);
   if (g.be == BE_COLOUR)
-    return size >= retro_serialize_size() && !memcmp(data, "TAMACO01", 8)
+    return size > 8 && !memcmp(data, "TAMACO01", 8) /* older, shorter states load too */
         && co_state_load((const uint8_t *)data + 8, size - 8);
   if (g.be == BE_CONN)
     return size >= retro_serialize_size() && !memcmp(data, CN_MAGIC_FILE, 8)

@@ -91,7 +91,11 @@ int main(int argc, char **argv)
       FILE *sf;
       if (mem && a[1] == 's' && ser(mem, n) && (sf = fopen(b, "wb"))) { fwrite(mem, 1, n, sf); fclose(sf); }
       else if (mem && a[1] == 'l' && (sf = fopen(b, "rb"))) {
-        if (fread(mem, 1, n, sf) != n || !unser(mem, n)) fprintf(stderr, "sload %s failed\n", b);
+        /* the file may be shorter (an older state) or longer (a linked pair) */
+        long fl;
+        fseek(sf, 0, SEEK_END); fl = ftell(sf); fseek(sf, 0, SEEK_SET);
+        if (fl > 0 && (size_t)fl != n) { free(mem); n = (size_t)fl; mem = malloc(n); }
+        if (!mem || fread(mem, 1, n, sf) != n || !unser(mem, n)) fprintf(stderr, "sload %s failed\n", b);
         fclose(sf);
       }
       free(mem);
