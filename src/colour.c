@@ -100,9 +100,10 @@ static int64_t saved_wall_[2]; /* from the save's WALL trailer, 0 if none */
 /* interrupt controller                                                      */
 /* ------------------------------------------------------------------------- */
 
-/* the 4U's serial channel goes to its PN512 NFC chip instead of an IrDA LED
-   (the firmware sets B15 bit 0, which the infrared models never do) */
-#define nfc_wired() (!l27 && (s.io[0xB15] & 1 ? (nfc_seen_[cur] = 1) : nfc_seen_[cur]))
+/* the 4U's serial channel goes to its PN512 NFC chip instead of an IrDA LED:
+   it turns the channel on (B15 bit 0) without IrDA mode (B14 bits 0-1), where
+   the infrared models always pick IrDA */
+#define nfc_wired() (!l27 && ((s.io[0xB15] & 1) && !(s.io[0xB14] & 3) ? (nfc_seen_[cur] = 1) : nfc_seen_[cur]))
 static uint8_t nfc_seen_[2];
 
 typedef struct { uint8_t reg, bit, vec, preg, shift; } src_t;
