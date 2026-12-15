@@ -103,6 +103,7 @@ static struct {
   int cn_linked;        /* a second Connection is running beside the first */
   int co_linked;        /* the same for the colour models */
   int mt_linked;        /* and for the Meets / On */
+  int sm_linked;        /* and the Smart (by sound) */
   double cn_phase;
 
   /* paradise */
@@ -290,7 +291,7 @@ static int joy(unsigned id)
 static struct retro_variable option_defs[] = {
   { "tama_keep_time", "Keep time running while closed; enabled|disabled" },
   { "tama_lcd_palette", "Classic LCD colours; Greenish|Grey|White|Inverted" },
-  { "tama_link", "Link a second console (Paradise / My Lab prongs, Connection infrared; restart content); disabled|enabled" },
+  { "tama_link", "Link a second console (Paradise / My Lab prongs, infrared, 4U NFC, Smart sound; restart content); disabled|enabled" },
   { NULL, NULL },
 };
 
@@ -1953,21 +1954,102 @@ static void meets_frame(void)
 /* ------------------------------------------------------------------------- */
 /* Tamagotchi Smart (GeneralPlus GPL951, u'nSP)                              */
 
+static void sm_write_save_slot(int which, const char *path)
+{
+  size_t n;
+  uint8_t *buf;
+  sm_select(which);
+  n = sm_save_size();
+  buf = (uint8_t *)malloc(n);
+  if (buf) {
+    sm_save(buf);
+    write_file(path, buf, n);
+    free(buf);
+  }
+  sm_select(0);
+}
+
 static void sm_write_save(void)
 {
-  size_t n = sm_save_size();
-  uint8_t *buf = (uint8_t *)malloc(n);
-  if (!buf)
+  sm_write_save_slot(0, g.save_path);
+  if (g.sm_linked)
+    sm_write_save_slot(1, g.save_path2);
+}
+
+static void sm_read_save_slot(int which, const char *path)
+{
+  uint8_t *buf = NULL;
+  size_t blen = 0;
+  sm_select(which);
+  if (read_file(path, &buf, &blen)) {
+    if (sm_load_save(buf, blen)) {
+      sm_reset();
+      logf_(RETRO_LOG_INFO, "restored Smart save (%s)", path);
+    }
+    free(buf);
+  }
+  sm_set_wall((int64_t)local_now());
+  sm_select(0);
+}
+
+static int smart_partner_ok(const char *path)
+{
+  uint8_t *data = NULL;
+  size_t len = 0;
+  int ok;
+  if (!read_file(path, &data, &len)) return 0;
+  ok = sm_probe(data, len);
+  free(data);
+  return ok;
+}
+
+/* Sound link: a second Smart from system/tamagotchi/link/, each one's
+   speaker held to the other's microphone */
+static void smart_link_begin(void)
+{
+  char path[1100], name[512], mine[512], *dot;
+  const char *dir = NULL;
+  uint8_t *data = NULL;
+  size_t len = 0;
+  int found;
+  partner_filter = smart_partner_ok;
+  found = find_partner_range(path, sizeof(path), 1024 * 1024, 16 * 1024 * 1024);
+  partner_filter = NULL;
+  if (!found) {
+    osd("Link: put the partner's Smart dump in system/tamagotchi/link/", 360);
     return;
-  sm_save(buf);
-  write_file(g.save_path, buf, n);
-  free(buf);
+  }
+  if (!read_file(path, &data, &len)) return;
+  if (!sm_partner_init(data, len)) {
+    free(data);
+    return;
+  }
+  free(data);
+  snprintf(name, sizeof(name), "%s", base_name(path));
+  dot = strrchr(name, '.');
+  if (dot) *dot = 0;
+  snprintf(mine, sizeof(mine), "%s", base_name(g.content_path));
+  dot = strrchr(mine, '.');
+  if (dot) *dot = 0;
+  if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir) || !dir || !*dir)
+    dir = g.system_dir[0] ? g.system_dir : ".";
+  snprintf(g.save_path2, sizeof(g.save_path2), same_name_ci(mine, name) ? "%s/%s.link.smsav" : "%s/%s.smsav", dir, name);
+  sm_read_save_slot(1, g.save_path2);
+  sm_link_start();
+  g.sm_linked = 1;
+  g.focus = 0;
+  g.w = 2 * SM_LCD_W + CO_GAP;
+  g.h = SM_LCD_H + CO_BAR;
+  {
+    char msg[200];
+    snprintf(msg, sizeof(msg), "Linked with %s by sound. Select switches which one you touch", name);
+    osd(msg, 420);
+  }
 }
 
 static int smart_load(const uint8_t *data, size_t len)
 {
-  uint8_t *buf = NULL;
-  size_t blen = 0;
+  sm_select(0);
   if (!sm_probe(data, len) || !sm_init(data, len))
     return 0;
   g.be = BE_SMART;
@@ -1977,14 +2059,10 @@ static int smart_load(const uint8_t *data, size_t len)
   make_save_path("smsav");
   if (!sm_boot_ok())
     osd("This Smart dump looks damaged: its boot checksum doesn't match, so it may not start", 600);
-  if (read_file(g.save_path, &buf, &blen)) {
-    if (sm_load_save(buf, blen)) {
-      sm_reset();
-      logf_(RETRO_LOG_INFO, "restored Smart save (%s)", g.save_path);
-    }
-    free(buf);
-  }
-  sm_set_wall((int64_t)local_now());
+  sm_read_save_slot(0, g.save_path);
+  g.sm_linked = 0;
+  if (g.link_opt)
+    smart_link_begin();
   return 1;
 }
 
@@ -2036,22 +2114,65 @@ static void smart_frame(void)
     else if (sm_swipe.left < 17) touch |= sm_swipe.to;
     sm_swipe.left--;
   }
-  home = joy(RETRO_DEVICE_ID_JOYPAD_START) || joy(RETRO_DEVICE_ID_JOYPAD_SELECT) ||
-         joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_R);
-  sm_set_input(touch, home);
-  sm_run_frame();
-  {
-    int16_t mono[AUDIO_FRAME];
-    sm_audio(mono, AUDIO_FRAME, AUDIO_RATE);
-    for (i = 0; i < AUDIO_FRAME; i++)
-      g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+  home = joy(RETRO_DEVICE_ID_JOYPAD_START) || joy(RETRO_DEVICE_ID_JOYPAD_L) || joy(RETRO_DEVICE_ID_JOYPAD_R);
+  if (!g.sm_linked) {
+    home |= joy(RETRO_DEVICE_ID_JOYPAD_SELECT);
+    sm_set_input(touch, home);
+    sm_run_frame();
+    {
+      int16_t mono[AUDIO_FRAME];
+      sm_audio(mono, AUDIO_FRAME, AUDIO_RATE);
+      for (i = 0; i < AUDIO_FRAME; i++)
+        g.audio[2 * i] = g.audio[2 * i + 1] = mono[i];
+    }
+    src = sm_frame();
+    for (i = 0; i < SM_LCD_W * SM_LCD_H; i++)
+      g.fb[i] = src[i];
+  } else {
+    /* Select switches which one the touches go to; both run each frame */
+    int sel = joy(RETRO_DEVICE_ID_JOYPAD_SELECT), k;
+    unsigned x, y;
+    uint16_t on = rgb(0xFF, 0x8C, 0xD8), off = rgb(0x40, 0x40, 0x50);
+    int16_t m1[AUDIO_FRAME], m2[AUDIO_FRAME];
+    if (sel && !g.prev_select)
+      g.focus ^= 1;
+    g.prev_select = sel;
+    for (k = 0; k < 2; k++) {
+      sm_select(k);
+      sm_set_input(g.focus == k ? touch : 0, g.focus == k ? home : 0);
+      sm_run_frame();
+    }
+    sm_select(0);
+    sm_audio(m1, AUDIO_FRAME, AUDIO_RATE);
+    sm_select(1);
+    sm_audio(m2, AUDIO_FRAME, AUDIO_RATE);
+    sm_select(0);
+    for (i = 0; i < AUDIO_FRAME; i++) {
+      int l = m1[i] + m2[i] / 3, r = m2[i] + m1[i] / 3;
+      g.audio[2 * i] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+      g.audio[2 * i + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+    for (i = 0; i < g.w * g.h; i++)
+      g.fb[i] = rgb(0x20, 0x20, 0x28);
+    for (k = 0; k < 2; k++) {
+      unsigned ox = k ? SM_LCD_W + CO_GAP : 0;
+      sm_select(k);
+      src = sm_frame();
+      for (y = 0; y < SM_LCD_H; y++)
+        memcpy(&g.fb[y * g.w + ox], &src[y * SM_LCD_W], SM_LCD_W * 2);
+      for (y = SM_LCD_H + 1; y < g.h; y++)
+        for (x = 0; x < SM_LCD_W; x++)
+          g.fb[y * g.w + ox + x] = g.focus == k ? on : off;
+    }
+    sm_select(0);
   }
-  src = sm_frame();
-  for (i = 0; i < SM_LCD_W * SM_LCD_H; i++)
-    g.fb[i] = src[i];
-  if (sm_save_dirty() && g.frames - g.last_save_frame >= 30 * FPS) {
-    g.last_save_frame = g.frames;
-    sm_write_save();
+  if (g.frames - g.last_save_frame >= 30 * FPS) {
+    int dirty = sm_save_dirty();
+    if (g.sm_linked) { sm_select(1); dirty |= sm_save_dirty(); sm_select(0); }
+    if (dirty) {
+      g.last_save_frame = g.frames;
+      sm_write_save();
+    }
   }
 }
 
@@ -2188,6 +2309,36 @@ RETRO_API int retro_tama_test_costate(int which, const char *path, int save)
   co_select(0);
   if (ok && !save && g.co_linked)
     co_link_start(); /* the clocks moved: line the link up again */
+  free(buf);
+  return ok;
+}
+
+RETRO_API int retro_tama_test_smstate(int which, const char *path, int save);
+RETRO_API int retro_tama_test_smstate(int which, const char *path, int save)
+{
+  /* save (1) or load (0) one Smart's machine state, in the retro_serialize
+     layout (8-byte tag, then the state) */
+  size_t n = 8 + sm_state_size();
+  uint8_t *buf;
+  int ok = 0;
+  if (g.be != BE_SMART) return 0;
+  buf = (uint8_t *)malloc(n);
+  if (!buf) return 0;
+  sm_select(which);
+  if (save) {
+    memcpy(buf, "TAMASM01", 8);
+    sm_state_save(buf + 8);
+    ok = write_file(path, buf, n);
+  } else {
+    FILE *f = fopen(path, "rb");
+    if (f) {
+      ok = fread(buf, 1, n, f) == n && !memcmp(buf, "TAMASM01", 8) && sm_state_load(buf + 8, n - 8);
+      fclose(f);
+    }
+  }
+  sm_select(0);
+  if (ok && !save && g.sm_linked)
+    sm_link_start();
   free(buf);
   return ok;
 }
@@ -2355,6 +2506,10 @@ void retro_unload_game(void)
     mt_deinit();
   } else if (g.be == BE_SMART) {
     sm_write_save();
+    if (g.sm_linked)
+      sm_link_stop();
+    g.sm_linked = 0;
+    sm_select(0);
     sm_deinit();
   } else if (g.be == BE_PARADISE) {
     if (g.search)
@@ -2420,6 +2575,13 @@ void retro_reset(void)
   } else if (g.be == BE_SMART) {
     sm_reset();
     sm_set_wall((int64_t)local_now());
+    if (g.sm_linked) {
+      sm_select(1);
+      sm_reset();
+      sm_set_wall((int64_t)local_now());
+      sm_select(0);
+      sm_link_start();
+    }
   }
   else if (g.be == BE_PARADISE && g.pdz) {
     pdz_reset(g.pdz);

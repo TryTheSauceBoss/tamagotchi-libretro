@@ -35,7 +35,7 @@ static bool env(unsigned cmd, void *data)
 static void video(const void *d, unsigned w, unsigned h, size_t p) { if (d) { FB = d; W = w; H = h; PITCH = p; } }
 static size_t audio(const int16_t *d, size_t n) { (void)d; return n; }
 static void poll_(void) {}
-static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id) { (void)port; (void)dev; (void)idx; return id < 16 ? pressed[id] : 0; }
+static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id) { (void)port; (void)idx; return (dev == 1 && id < 16) ? pressed[id] : 0; } /* joypad only */
 static int bid(const char *s)
 {
   static const char *n[] = {"B","Y","SEL","START","U","D","LEFT","RIGHT","A","X","L","R"};
@@ -99,6 +99,13 @@ int main(int argc, char **argv)
         fclose(sf);
       }
       free(mem);
+    }
+    else if (!strcmp(a, "smstate") || !strcmp(a, "smsave")) {
+      /* smstate N FILE / smsave N FILE: load/save Smart console N's state */
+      int (*f)(int, const char *, int) = (int (*)(int, const char *, int))dlsym(h, "retro_tama_test_smstate");
+      char fn[256] = "";
+      sscanf(line, "%*s %*s %255s", fn);
+      if (!f || !f(atoi(b), fn, !strcmp(a, "smsave"))) fprintf(stderr, "%s %s failed\n", a, fn);
     }
     else if (!strcmp(a, "costate") || !strcmp(a, "cosave")) {
       /* costate N FILE / cosave N FILE: load/save colour console N's state */
