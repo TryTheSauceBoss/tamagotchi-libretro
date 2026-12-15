@@ -2007,20 +2007,33 @@ static void smart_frame(void)
     int py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
     touch |= (py < 0) ? (px < 0 ? 1u : 2u) : (px < 0 ? 4u : 8u);
   }
-  /* d-pad: swipe along the top row (left/right) or the left column (up/down) */
+  /* d-pad: swipe along the top row (left/right) or the right column (up/down) */
   if (joy(RETRO_DEVICE_ID_JOYPAD_RIGHT)) dir = 1;
   else if (joy(RETRO_DEVICE_ID_JOYPAD_LEFT)) dir = 2;
   else if (joy(RETRO_DEVICE_ID_JOYPAD_DOWN)) dir = 3;
   else if (joy(RETRO_DEVICE_ID_JOYPAD_UP)) dir = 4;
   if (dir && dir != sm_swipe.prev && !sm_swipe.left) {
-    static const unsigned from[5] = { 0, 1, 2, 1, 4 }, to[5] = { 0, 2, 1, 4, 1 };
+    /* right/left along the top row, down/up along the right column; the
+       firmware takes the first pad as a tap if it is held much longer */
+    static const unsigned from[5] = { 0, 1, 2, 2, 8 }, to[5] = { 0, 2, 1, 8, 2 };
     sm_swipe.from = from[dir];
     sm_swipe.to = to[dir];
-    sm_swipe.left = 16;
+    sm_swipe.left = 21;
   }
   sm_swipe.prev = dir;
+  /* the firmware scans the pads in turn and misses a touch shorter than
+     about 10 frames on some of them: keep every tap for at least 12 */
+  {
+    static int hold[4];
+    for (i = 0; i < 4; i++) {
+      if (touch & (1u << i)) hold[i] = 12;
+      else if (hold[i] > 0) { hold[i]--; touch |= 1u << i; }
+    }
+  }
   if (sm_swipe.left) {
-    touch |= sm_swipe.left > 8 ? sm_swipe.from : sm_swipe.to;
+    /* 4 frames on the first pad, a frame off, then 16 on the second */
+    if (sm_swipe.left > 17) touch |= sm_swipe.from;
+    else if (sm_swipe.left < 17) touch |= sm_swipe.to;
     sm_swipe.left--;
   }
   home = joy(RETRO_DEVICE_ID_JOYPAD_START) || joy(RETRO_DEVICE_ID_JOYPAD_SELECT) ||
@@ -2131,6 +2144,12 @@ RETRO_API int retro_tama_test_dump(int which, const char *path)
       co_select(which);
       for (i = 0; i < len; i++) buf[i] = co_test_peek((uint32_t)(addr + i));
       co_select(0);
+    } else if (g.be == BE_SMART) {
+      unsigned long i;
+      for (i = 0; i + 1 < len; i += 2) {
+        uint16_t w = sm_test_peek((uint32_t)(addr + i / 2));
+        buf[i] = (uint8_t)w; buf[i + 1] = (uint8_t)(w >> 8);
+      }
     } else {
       unsigned long i;
       for (i = 0; i < len; i++) buf[i] = cn_test_peek((uint16_t)(addr + i));
