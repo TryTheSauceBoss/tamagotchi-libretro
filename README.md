@@ -113,7 +113,7 @@ stage they can.
 
 Tropical and Glacier also have two-player games: CONNECTION > MINI GAMES >
 HOCKEY or SHOOTING on both, the same way. Both were tested with two
-Tropicals: in HOCKEY the puck crosses from one screen to the other and both
+Tropicals and with two Glaciers: in HOCKEY the puck crosses from one screen to the other and both
 keep score; in SHOOTING both count down together, play, and show the result.
 The "connect two devices" screen gives up after a while, so set up the second
 console quickly once the first is waiting.
@@ -169,7 +169,11 @@ fine) in `system/tamagotchi/link/`, turn the option on and reload. On both,
 pick the heart icon (the fifth), then B, the partner's model (iDL, or TAMA
 iDL on the P's) and an activity (PLAY, TAKE PHOTO...). Let one of them wait on STAND BY and press
 B on the other: it calls, the one on stand-by answers. Babies, sleeping or
-sick pets can't connect.
+sick pets can't connect. SWAP ITEM was tested between two iD Ls: one picks
+TAKE (STAND BY), the other GIVE > ITEM > the item, then B again on its own
+STAND BY to call; the pet walks over with a gift box and the item moves from
+one chest to the other. To have something to give, buy it at TAMASHOP (go out,
+second page). Medicine on the iD L is the clover icon (the ninth), not the cap.
 
 **m!x** links by infrared with another m!x (the same dump is fine). Put it in
 `system/tamagotchi/link/` on its own (an iD L dump there would be picked
