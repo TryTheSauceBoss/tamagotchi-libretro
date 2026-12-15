@@ -112,8 +112,9 @@ B on either. Babies can't connect yet ("STILL CAN'T USE!"); from the kid
 stage they can.
 
 Tropical and Glacier also have two-player games: CONNECTION > MINI GAMES >
-HOCKEY or SHOOTING on both, the same way. HOCKEY was tested with two
-Tropicals: the puck crosses from one screen to the other and both keep score.
+HOCKEY or SHOOTING on both, the same way. Both were tested with two
+Tropicals: in HOCKEY the puck crosses from one screen to the other and both
+keep score; in SHOOTING both count down together, play, and show the result.
 The "connect two devices" screen gives up after a while, so set up the second
 console quickly once the first is waiting.
 
