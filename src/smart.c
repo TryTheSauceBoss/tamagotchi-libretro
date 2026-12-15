@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 #define CLK 48000000ull
 #define VB_CYC (CLK / 60)
@@ -27,6 +28,8 @@
 #define NSECT ((16u << 20) / SECT)
 #define CTS_BASE 400 /* the firmware sums ~40 counts in 16 bits */
 #define CTS_TOUCH 20
+
+typedef struct { uint64_t t; double ph; uint32_t per; uint8_t on; } sm_tone_t;
 
 typedef struct {
   uint16_t ram[RAMW];
@@ -91,12 +94,18 @@ typedef struct {
   uint32_t snd_pos;
   /* microphone (the audio ADC at 0x79B0-0x79BB): one sample per IRQ 1 */
   uint64_t mic_next;
-  uint16_t mic_flag, mic_val;
-  /* the speaker at the microphone's 8 kHz, for a linked partner to hear */
-  int16_t spk[4096];
-  uint32_t spk_n, mic_n;
-  int32_t spk_acc, spk_cnt;
-  uint32_t spk_frac;
+  uint16_t mic_flag;
+  /* the link tone: timer 1's PWM output drives the speaker at 17-26 kHz.
+     Each change of its period is logged with the phase reached so far, so a
+     linked partner's microphone can hear the waveform at any moment. */
+  sm_tone_t tone[1024];
+  uint32_t tone_n;
+  /* the link's clock: frames run since linking, and where this one began */
+  uint64_t lframe, fstart;
+  uint64_t adc_t; /* link time of the ADC's last conversion */
+  /* timer H as it stood at the last timebase C tick (see tb_run) */
+  uint32_t th_snap;
+  int th_ok;
 } sm_machine_t;
 
 /* two consoles when linked: everything works on the selected one */
@@ -125,13 +134,20 @@ static void flash_touch(uint32_t a)
 }
 
 /* ------------------------------------------------------------------------- */
-/* timers: srcA 0 sysclk/2, 1 sysclk/256, 2 32768 Hz, 3 8192 Hz, 4 4096 Hz;  */
+/* timers: srcA 0 sysclk, 1 sysclk/256, 2 32768 Hz, 3 8192 Hz, 4 4096 Hz;  */
 /* count up from the preload, flag bit 15 on overflow                        */
+
+/* time on the link's clock: both consoles run one frame each per frame, so
+   this stays the same for both whatever their own cycle counters say */
+static uint64_t link_now(void) { return M.lframe * VB_CYC + (M.cpu.cycles - M.fstart); }
 
 static uint64_t tdiv(int n)
 {
   switch (S.tctl[n] & 0xf) {
-  case 0: return 2 * 256;
+  /* source 0 is sysclk (the firmware times it against timebase C); timers
+     E and F (0x7A20/0x7A21) run at twice that: the link sets F for 48 kHz
+     ADC samples with the same divider that gives timer B its 17 kHz tone */
+  case 0: return n >= 4 && n <= 5 ? 128 : 256;
   case 1: return 256 * 256;
   case 2: return CLK * 256 / 32768;
   case 3: return CLK * 256 / 8192;
@@ -140,26 +156,31 @@ static uint64_t tdiv(int n)
   }
 }
 
+/* Every timer counts the ticks of a shared prescaler, so timers on the same
+   source tick together (the link's tone pacing relies on timers C and D,
+   both at 4096 Hz, landing in the same interrupt).  dv is the source period
+   in 1/256 cycles; tick k happens at cycle ceil(k * dv / 256). */
 static void timers_run(void)
 {
-  uint64_t d = M.cpu.cycles - S.tlast;
+  uint64_t now = M.cpu.cycles, last = S.tlast;
   int n;
-  S.tlast = M.cpu.cycles;
-  if (!d) return;
+  S.tlast = now;
+  if (now == last) return;
   for (n = 0; n < 8; n++) {
-    uint64_t dv, ticks, to_of;
+    uint64_t dv, ticks, to_of, k;
     uint32_t per;
     if (!(S.tctl[n] & 0x2000) || !(dv = tdiv(n))) continue;
-    S.tacc[n] += d * 256;
-    ticks = S.tacc[n] / dv;
-    S.tacc[n] %= dv;
+    k = now * 256 / dv;
+    ticks = k - last * 256 / dv;
     if (!ticks) continue;
     per = 0x10000 - S.tpre[n];
     to_of = 0x10000 - S.tcnt[n];
     if (ticks >= to_of) {
+      uint64_t r = (ticks - to_of) % per;
       S.tctl[n] |= 0x8000;
-      ticks -= to_of;
-      S.tcnt[n] = S.tpre[n] + (uint32_t)(ticks % per);
+      S.tcnt[n] = S.tpre[n] + (uint32_t)r;
+      /* timer F starts the ADC: remember when it last overflowed */
+      if (n == 5) M.adc_t = link_now() - (now - ((k - r) * dv + 255) / 256);
     } else
       S.tcnt[n] += (uint32_t)ticks;
   }
@@ -172,7 +193,7 @@ static uint64_t timer_next(void)
   for (n = 0; n < 8; n++) {
     uint64_t dv, t;
     if ((S.tctl[n] & 0x6000) != 0x6000 || !(dv = tdiv(n))) continue;
-    t = M.cpu.cycles + ((0x10000 - S.tcnt[n]) * dv - S.tacc[n]) / 256 + 1;
+    t = ((M.cpu.cycles * 256 / dv + (0x10000 - S.tcnt[n])) * dv + 255) / 256;
     if (t < best) best = t;
   }
   return best;
@@ -202,6 +223,19 @@ static void tb_run(void)
     if (!S.tbnext[n]) S.tbnext[n] = M.cpu.cycles + p;
     while (M.cpu.cycles >= S.tbnext[n]) {
       S.tbctl[n] |= 0x8000;
+      if (n == 2 && (S.tctl[7] & 0x2000) && tdiv(7)) {
+        /* The firmware's timebase C handler reads timer H to measure the
+           clock (and from it the link's tone and sample rates).  On the toy
+           it gets there promptly; here the link's DSP, running long in a
+           higher priority interrupt, can hold it off by thousands of cycles
+           and skew the measurement.  So it reads timer H as of the tick. */
+        uint64_t back = (M.cpu.cycles - S.tbnext[n]) * 256 / tdiv(7);
+        uint32_t per = 0x10000 - S.tpre[7], v;
+        timers_run();
+        v = (uint32_t)((S.tcnt[7] - S.tpre[7] + per - back % per) % per) + S.tpre[7];
+        M.th_snap = v;
+        M.th_ok = 1;
+      }
       S.tbnext[n] += p;
     }
   }
@@ -282,8 +316,10 @@ void sm_set_wall(int64_t local_epoch)
 /* interrupts (IRQ lines as the firmware's handlers expect them)              */
 
 /* The audio ADC hands the firmware one microphone sample at a time: IRQ 1
-   (INT_Status2 bit 0) with the sample in 0x79B4, cleared through 0x79B3 bit
-   15.  It runs while 0x79B1 bit 0 is set, at 8 kHz (timer F's rate). */
+   (INT_Status2 bit 0), cleared through 0x79B3 bit 15, at 8 kHz while 0x79B1
+   bit 0 is set.  0x79B4 holds the sample in offset binary.  The link code
+   also reads 0x79B4 straight from its 24 kHz FIQ, so the value is taken at
+   the moment of the read. */
 #define MIC_RATE 8000u
 static int16_t mic_input(void);
 
@@ -292,11 +328,79 @@ static void mic_run(void)
   if (!(S.io[0x9B1] & 1)) { M.mic_next = 0; return; }
   if (!M.mic_next) M.mic_next = M.cpu.cycles + CLK / MIC_RATE;
   while (M.cpu.cycles >= M.mic_next) {
-    M.mic_val = (uint16_t)mic_input();
     M.mic_flag = 1;
     M.mic_next += CLK / MIC_RATE;
   }
 }
+
+/* timer 1 with its compare output on (0x7A09) is the link tone */
+static void tone_update(void)
+{
+  uint32_t per = (0x10000 - S.tpre[1]) * (uint32_t)(tdiv(1) / 256);
+  uint8_t on = (S.tctl[1] & 0x2000) && (S.io[0xA09] & 0xC000) && per >= 2;
+  uint64_t t = link_now();
+  double ph = 0;
+  if (M.tone_n) {
+    const sm_tone_t *l = &M.tone[(M.tone_n - 1) & 1023];
+    if (l->on == on && l->per == per) return;
+    ph = l->ph + (l->per ? (double)(t - l->t) / l->per : 0);
+    ph -= (double)(uint64_t)ph;
+  }
+#ifdef SM_DEBUG
+  { static FILE *f; static int tried; if (!tried) { tried = 1; if (getenv("SM_TONELOG")) f = fopen(getenv("SM_TONELOG"), "w"); }
+    if (f) fprintf(f, "%d %llu %u %d\n", sm_cur, (unsigned long long)t, per, on); }
+#endif
+  M.tone[M.tone_n & 1023].t = t;
+  M.tone[M.tone_n & 1023].ph = ph;
+  M.tone[M.tone_n & 1023].per = per;
+  M.tone[M.tone_n & 1023].on = on;
+  M.tone_n++;
+}
+
+/* what machine o's speaker puts out at its own cycle t */
+static int16_t tone_at(const sm_machine_t *o, uint64_t t)
+{
+  uint32_t i = o->tone_n, k;
+  for (k = 0; k < 1024 && i; k++, i--) {
+    const sm_tone_t *e = &o->tone[(i - 1) & 1023];
+    if (e->t <= t) {
+      double ph;
+      if (!e->on) return 0;
+      ph = e->ph + (double)(t - e->t) / e->per;
+#ifdef SM_DEBUG
+      if (getenv("SM_TONESQ")) return (int16_t)((ph - (double)(uint64_t)ph) < 0.5 ? atoi(getenv("SM_TONESQ")) : -atoi(getenv("SM_TONESQ")));
+      if (getenv("SM_TONEAMP")) return (int16_t)(sin(ph * 6.283185307179586) * atof(getenv("SM_TONEAMP")));
+#endif
+      return (int16_t)(sin(ph * 6.283185307179586) * 2500.0);
+    }
+  }
+  return 0;
+}
+
+#ifdef SM_DEBUG
+static void sm_trace(void *u, uint32_t pc)
+{
+  static long lo = -1, hi, left;
+  (void)u;
+  if (lo < 0) { sscanf(getenv("SMTR"), "%lx:%lx:%ld", &lo, &hi, &left); }
+  if (getenv("SMTRCPU") && atoi(getenv("SMTRCPU")) != sm_cur) return;
+  if (lo == 0xffff) { /* ring mode: dump the last 300 instructions when pc leaves the ROM */
+    static char ring[3000][120]; static int rp, done;
+    if (done) return;
+    snprintf(ring[rp], 120, "R %06X %04X r1=%04X r2=%04X r3=%04X r4=%04X bp=%04X sr=%04X sp=%04X", (unsigned)pc, rd(0, pc),
+             M.cpu.m_r[1], M.cpu.m_r[2], M.cpu.m_r[3], M.cpu.m_r[4], M.cpu.m_r[5], M.cpu.m_r[6], M.cpu.m_r[0]);
+    rp = (rp + 1) % 3000;
+    static int hits;
+    if (pc > 0xA0000 || (getenv("SMTRPC") && pc == strtoul(getenv("SMTRPC"), NULL, 16) && ++hits >= (getenv("SMTRN") ? atoi(getenv("SMTRN")) : 1))) { int k; done = 1; for (k = 0; k < 3000; k++) fprintf(stderr, "%s\n", ring[(rp + k) % 3000]); }
+    return;
+  }
+  if ((long)pc >= lo && (long)pc <= hi && left > 0) {
+    left--;
+    fprintf(stderr, "T%d %06X %04X r1=%04X r2=%04X r3=%04X r4=%04X bp=%04X sr=%04X sp=%04X fe=%d f=%d ie=%d c=%llu adc=%llu now=%llu t5=%04X/%04X\n", sm_cur, (unsigned)pc, rd(0, pc),
+            M.cpu.m_r[1], M.cpu.m_r[2], M.cpu.m_r[3], M.cpu.m_r[4], M.cpu.m_r[5], M.cpu.m_r[6], M.cpu.m_r[0], (int)M.cpu.m_enable_fiq, (int)M.cpu.m_fiq, (int)M.cpu.m_enable_irq, (unsigned long long)M.cpu.cycles, (unsigned long long)M.adc_t, (unsigned long long)link_now(), S.tctl[5], S.tcnt[5]);
+  }
+}
+#endif
 
 static void irq_update(void)
 {
@@ -304,7 +408,9 @@ static void irq_update(void)
   int tb2 = (S.tbctl[2] & 0xC000) == 0xC000, tm = 0, n;
   if (S.cts_done && M.cpu.cycles >= S.cts_done) { S.cts_done = 0; S.cts_flag = 1; }
   for (n = 0; n < 8; n++)
-    if ((S.tctl[n] & 0xC000) == 0xC000) tm = 1;
+    if (n != 5 && (S.tctl[n] & 0xC000) == 0xC000) tm = 1;
+  /* timer 5 (0x7A21) is the FIQ: the sound modem's sample clock */
+  unsp_set_irq(&M.cpu, UNSP_FIQ_LINE, (S.tctl[5] & 0xC000) == 0xC000);
   unsp_set_irq(&M.cpu, UNSP_IRQ1_LINE, M.mic_flag);
   unsp_set_irq(&M.cpu, UNSP_IRQ4_LINE, tm || S.spu.beat_irq);
   unsp_set_irq(&M.cpu, UNSP_IRQ5_LINE, (S.vstat & S.io[0x062]) != 0);
@@ -450,7 +556,14 @@ static uint16_t io_read_(uint32_t a)
   case 0x7868:                                              /* home button, active low */
   case 0x786E: return S.home ? (v & ~4) : (v | 4);
   case 0x7870: return (M.cpu.cycles - S.spi0_t > 2000) ? (v | 0x1000) : (v & ~0x1000);
-  case 0x79B4: return M.mic_val;
+  case 0x79B4: {
+    int16_t mv = mic_input();
+#ifdef SM_DEBUG
+    { static FILE *f; static int tried; if (!tried) { tried = 1; if (getenv("SM_MICLOG")) f = fopen(getenv("SM_MICLOG"), "wb"); }
+      if (f && sm_cur == 1) { uint64_t c = M.cpu.cycles; uint32_t pc = unsp_pc(&M.cpu); fwrite(&c, 8, 1, f); fwrite(&mv, 2, 1, f); fwrite(&pc, 4, 1, f); } }
+#endif
+    return (uint16_t)(mv ^ 0x8000);
+  }
   case 0x79B3: return (uint16_t)(v | (M.mic_flag ? 0x8000 : 0));
   case 0x78A1: {
     uint16_t r = M.mic_flag ? 1 : 0;
@@ -474,7 +587,14 @@ static uint16_t io_read_(uint32_t a)
   if (a >= 0x7A80 && a < 0x7A90) return S.dmap[(a >> 3) & 1][a & 7];
   if ((n = tfind(T_CTL, a)) >= 0) { timers_run(); return S.tctl[n]; }
   if ((n = tfind(T_PRE, a)) >= 0) return S.tpre[n];
-  if ((n = tfind(T_CNT, a)) >= 0) { timers_run(); return (uint16_t)S.tcnt[n]; }
+  if ((n = tfind(T_CNT, a)) >= 0) {
+    timers_run();
+    if (n == 7 && M.th_ok) { M.th_ok = 0; return (uint16_t)M.th_snap; }
+#ifdef SM_DEBUG
+    if (n == 7 && getenv("SMTH")) fprintf(stderr, "TH %llu %04X\n", (unsigned long long)M.cpu.cycles, (unsigned)S.tcnt[n]);
+#endif
+    return (uint16_t)S.tcnt[n];
+  }
   return v;
 }
 
@@ -543,15 +663,24 @@ static void io_write(uint32_t a, uint16_t v)
     if (v & 0x8000) o &= 0x7fff;
     if ((v & 0x2000) && !(o & 0x2000)) { S.tcnt[n] = S.tpre[n]; S.tacc[n] = 0; }
     S.tctl[n] = (uint16_t)((o & 0x8000) | (v & 0x7fff));
+    if (n == 1) tone_update();
+#ifdef SM_DEBUG
+    if (getenv("SMTC")) fprintf(stderr, "TC %d %04X pc=%06X\n", n, v, (unsigned)unsp_pc(&M.cpu));
+#endif
     return;
   }
-  if ((n = tfind(T_PRE, a)) >= 0) S.tpre[n] = v;
+  if ((n = tfind(T_PRE, a)) >= 0) { S.tpre[n] = v; if (n == 1) tone_update(); }
+  if (a == 0x7A09) tone_update();
 }
 
 static uint16_t rd(void *u, uint32_t a)
 {
   (void)u;
   a &= 0x3fffff;
+#ifdef SM_DEBUG
+  { static long ra = -2, rb; if (ra == -2) { char *e = getenv("SMRWATCH"), *q; ra = e ? strtol(e, &q, 16) : -1; rb = (e && *q == '-') ? strtol(q + 1, NULL, 16) : ra; }
+    if ((long)a >= ra && (long)a <= rb && u == NULL && M.cpu.trace != (void *)1) fprintf(stderr, "RD %d %04X pc=%06X t=%.3f\n", sm_cur, (unsigned)a, (unsigned)unsp_pc(&M.cpu), link_now() / 48e6); }
+#endif
   if (a < RAMW) return S.ram[a];
   if (a >= 0x7300 && a < 0x7400) return S.pal[((a - 0x7300) | ((S.io[0x03A] & 0xc) << 6)) & 0x3ff];
   if (a >= 0x7400 && a < 0x7800) return S.io[0x07E] == 1 ? S.spr[(a - 0x7400 + 0x400) & 0x7ff] : S.spr[a - 0x7400];
@@ -565,6 +694,10 @@ static void wr(void *u, uint32_t a, uint16_t v)
 {
   (void)u;
   a &= 0x3fffff;
+#ifdef SM_DEBUG
+  { static long wa = -2, wb; if (wa == -2) { char *e = getenv("SMWATCH"), *q; wa = e ? strtol(e, &q, 16) : -1; wb = (e && *q == '-') ? strtol(q + 1, NULL, 16) : wa; }
+    if ((long)a >= wa && (long)a <= wb) fprintf(stderr, "WATCH %d %04X <- %04X pc=%06X t=%llu\n", sm_cur, (unsigned)a, v, (unsigned)unsp_pc(&M.cpu), (unsigned long long)link_now()); }
+#endif
   if (a < RAMW) { S.ram[a] = v; return; }
   if (a >= 0x7300 && a < 0x7400) { S.pal[((a - 0x7300) | ((S.io[0x03A] & 0xc) << 6)) & 0x3ff] = v; return; }
   if (a >= 0x7400 && a < 0x7800) {
@@ -572,7 +705,15 @@ static void wr(void *u, uint32_t a, uint16_t v)
     else if (S.io[0x07E] == 0) S.spr[a - 0x7400] = v;
     return;
   }
-  if (a >= 0x7000 && a < 0x8000) io_write(a, v);
+#ifdef SM_DEBUG
+  if (a >= 0x7800 && a < 0x8000 && getenv("SMIOW")) fprintf(stderr, "IOW %04X %04X pc=%06X %d %.3f\n", (unsigned)a, v, (unsigned)unsp_pc(&M.cpu), sm_cur, link_now() / 48e6);
+#endif
+  if (a >= 0x7000 && a < 0x8000) {
+    io_write(a, v);
+    /* an acknowledge drops its interrupt at once: otherwise the handler's
+       RETI would see the stale line and run again for the same event */
+    irq_update();
+  }
 }
 
 /* the PPU reads graphics from the flash linearly */
@@ -731,8 +872,8 @@ int sm_partner_init(const uint8_t *data, size_t len)
 void sm_link_start(void)
 {
   sm_linked = sm_[0].flash && sm_[1].flash;
-  sm_[0].mic_n = sm_[1].mic_n = 0;
-  sm_[0].spk_n = sm_[1].spk_n = 0;
+  sm_[0].lframe = sm_[1].lframe = 0;
+  sm_[0].tone_n = sm_[1].tone_n = 0;
 }
 
 void sm_link_stop(void) { sm_linked = 0; }
@@ -786,16 +927,6 @@ static void spu_run(void)
       if (f) fwrite(&v, 2, 1, f);
     }
 #endif
-    /* 70312.5 Hz -> 8 kHz for the partner's microphone */
-    M.spk_acc += v;
-    M.spk_cnt++;
-    M.spk_frac += 8000u * 2u;
-    if (M.spk_frac >= 140625u) {
-      M.spk_frac -= 140625u;
-      M.spk[M.spk_n & 4095] = (int16_t)(M.spk_acc / M.spk_cnt);
-      M.spk_n++;
-      M.spk_acc = M.spk_cnt = 0;
-    }
     if (((M.snd_w + 1) & 8191) != M.snd_r) {
       M.snd[M.snd_w] = v;
       M.snd_w = (M.snd_w + 1) & 8191;
@@ -806,6 +937,8 @@ static void spu_run(void)
 void sm_run_frame(void)
 {
   uint64_t end = S.next_vb;
+  M.lframe++;
+  M.fstart = M.cpu.cycles;
   if (S.off) {
     /* asleep: screen dark, CPU stopped until something wakes it */
     M.cpu.cycles = end;
@@ -816,13 +949,39 @@ void sm_run_frame(void)
       power_on();
     return;
   }
+  /* MAME's u'nSP timings run this firmware a little fast (the toy fetches
+     its code through a flash cache).  The sound link needs it at about the
+     toy's pace: the listener's patience between words is counted in passes
+     of its main loop, and links reliably between 80% and 88%. */
+  unsp_set_speed(84);
+#ifdef SM_DEBUG
+  if (getenv("SMTR")) M.cpu.trace = sm_trace;
+  if (getenv("SM_SPEED")) unsp_set_speed(atoi(getenv("SM_SPEED")));
+#endif
   while (M.cpu.cycles < end) {
     spu_run();
     timers_run();
     tb_run();
     mic_run();
+#ifdef SM_DEBUG
+    {
+      static uint64_t nx;
+      static int on = -1;
+      if (on < 0) on = getenv("SMPC") != NULL;
+      if (on && M.cpu.cycles >= nx) { nx = M.cpu.cycles + 20000; { int q; fprintf(stderr, "TCS"); for (q = 0; q < 8; q++) fprintf(stderr, " %04X", S.tctl[q]); fprintf(stderr, " tb=%04X %04X %04X vs=%04X/%04X\n", S.tbctl[0], S.tbctl[1], S.tbctl[2], S.vstat, S.io[0x062]); } fprintf(stderr, "PC %06X t1=%04X t3=%04X t6=%04X t7=%04X beat=%d mic=%d sirq=%X irq=%d fiqen=%d fiq=%d\n", (unsigned)unsp_pc(&M.cpu), S.tctl[1], S.tctl[3], S.tctl[6], S.tctl[7], S.spu.beat_irq, M.mic_flag, (unsigned)M.cpu.m_sirq, (int)M.cpu.m_irq, (int)M.cpu.m_enable_fiq, (int)M.cpu.m_fiq); }
+    }
+#endif
     if (M.cpu.cycles >= rtc_next()) rtc_run();
     irq_update();
+#ifdef SM_DEBUG
+    if (getenv("SMLAT")) {
+      static uint64_t since;
+      if (M.cpu.m_sirq & (1u << UNSP_IRQ6_LINE)) {
+        if (!since) since = M.cpu.cycles;
+        else if (M.cpu.cycles - since > 1500) fprintf(stderr, "LAT %06X irq=%d pri=%d ine=%d ie=%d fiq=%d\n", (unsigned)unsp_pc(&M.cpu), (int)M.cpu.m_irq, (int)M.cpu.m_pri, (int)M.cpu.m_ine, (int)M.cpu.m_enable_irq, (int)M.cpu.m_fiq);
+      } else since = 0;
+    }
+#endif
     if (S.halted) {
       uint64_t t;
       if (M.cpu.m_sirq) { S.halted = 0; continue; }
@@ -840,17 +999,18 @@ void sm_run_frame(void)
       continue;
     }
     unsp_run(&M.cpu, 256);
+#ifdef SM_DEBUG
+    { static uint64_t busy, tot0, f; static int on = -1; if (on < 0) on = getenv("SMBUSY") != NULL;
+      if (on) { busy += 256; if (!tot0) tot0 = M.cpu.cycles; if (M.cpu.cycles - tot0 > (uint64_t)CLK) { fprintf(stderr, "BUSY%d %.0f%%\n", sm_cur, 100.0 * busy / (M.cpu.cycles - tot0)); busy = 0; tot0 = M.cpu.cycles; (void)f; } } }
+#endif
   }
   S.next_vb += VB_CYC;
   vblank();
 #ifdef SM_DEBUG
   if (getenv("SMLINK")) {
     static uint32_t fr[2];
-    if (++fr[sm_cur] % 60 == 0) {
-      int32_t e = 0; uint32_t k;
-      for (k = 0; k < 400; k++) { int v = M.spk[(M.spk_n - 1 - k) & 4095]; e += v < 0 ? -v : v; }
-      fprintf(stderr, "SM%d f=%u spk_n=%u mic_n=%u spk=%d mic_on=%d val=%04X off=%d\n", sm_cur, fr[sm_cur], M.spk_n, M.mic_n, e / 400, S.io[0x9B1] & 1, M.mic_val, S.off);
-    }
+    if (++fr[sm_cur] % 60 == 0)
+      fprintf(stderr, "SM%d f=%u tone_n=%u mic_on=%d\n", sm_cur, fr[sm_cur], M.tone_n, S.io[0x9B1] & 1);
   }
 #endif
 }
@@ -868,17 +1028,29 @@ static int16_t mic_input(void)
   if (getenv("SM_MICNOISE")) return (int16_t)((rand() & 0x3ff) - 0x200 + atoi(getenv("SM_MICNOISE")));
 #endif
   if (sm_linked) {
-    /* the partner's speaker, a frame behind so it has always been produced */
-    sm_machine_t *o = &sm_[sm_cur ^ 1];
-    uint32_t want = M.mic_n++;
-    int32_t v;
-    if (want + 200 > o->spk_n || want + 4000 < o->spk_n) {
-      M.mic_n = o->spk_n > 200 ? o->spk_n - 200 : 0; /* resync */
-      want = M.mic_n++;
-    }
-    if (want >= o->spk_n) return 0;
-    v = o->spk[want & 4095] * 4; /* held against the other's speaker */
-    return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+    /* the partner's tone two frames back, so it has always been produced:
+       both consoles run the same cycles per frame from the link's start */
+    const sm_machine_t *o = &sm_[sm_cur ^ 1];
+    uint64_t t = link_now();
+    int32_t r;
+    /* sampled when timer F last started a conversion, if it is running */
+    if ((S.tctl[5] & 0x2000) && M.adc_t <= t && t - M.adc_t < 0x10000) t = M.adc_t;
+    uint64_t delay = 2 * VB_CYC;
+#ifdef SM_DEBUG
+    if (getenv(sm_cur ? "SM_DELAY1" : "SM_DELAY0")) delay = (uint64_t)atoll(getenv(sm_cur ? "SM_DELAY1" : "SM_DELAY0"));
+#endif
+    if (t < 3 * VB_CYC) return 0;
+    r = tone_at(o, t - delay);
+#ifdef SM_DEBUG
+    { static FILE *f; static int tried; if (!tried) { tried = 1; if (getenv("SM_TLOG")) f = fopen(getenv("SM_TLOG"), "wb"); }
+      if (f && sm_cur == 1) { uint64_t tt = t; int16_t rv = (int16_t)r; uint32_t pc = unsp_pc(&M.cpu); fwrite(&tt, 8, 1, f); fwrite(&rv, 2, 1, f); fwrite(&pc, 4, 1, f); }
+      if (getenv("SM_FIQDBG") && sm_cur == 1 && unsp_pc(&M.cpu) == 0x91787) { static uint64_t last; static int n; if (t == last && n++ < 20) fprintf(stderr, "DUP now=%llu adc=%llu cnt=%04X ctl=%04X pre=%04X cyc=%llu\n", (unsigned long long)link_now(), (unsigned long long)M.adc_t, S.tcnt[5], S.tctl[5], S.tpre[5], (unsigned long long)M.cpu.cycles); last = t; } }
+#endif
+#ifdef SM_DEBUG
+    if (getenv("SM_NOISE")) r += (rand() % (2 * atoi(getenv("SM_NOISE")) + 1)) - atoi(getenv("SM_NOISE"));
+    { static unsigned k; if (getenv("SM_MICDBG") && ++k % 20000 == 0) fprintf(stderr, "MIC%d t=%llu now=%llu adc=%llu on=%d o.n=%u o.last=%llu/%u/%d r=%d\n", sm_cur, (unsigned long long)t, (unsigned long long)link_now(), (unsigned long long)M.adc_t, (S.tctl[5] & 0x2000) != 0, o->tone_n, o->tone_n ? (unsigned long long)o->tone[(o->tone_n - 1) & 1023].t : 0ull, o->tone_n ? o->tone[(o->tone_n - 1) & 1023].per : 0, o->tone_n ? o->tone[(o->tone_n - 1) & 1023].on : 0, r); }
+#endif
+    return (int16_t)r;
   }
   return 0;
 }

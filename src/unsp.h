@@ -36,4 +36,6 @@ void unsp_set_irq(unsp_t *c, int line, int state);
 /* run until icount cycles are spent; returns cycles used */
 int unsp_run(unsp_t *c, int cycles);
 uint32_t unsp_pc(const unsp_t *c);
+/* instruction cycles run per 100 clock cycles, for every core (default 100) */
+void unsp_set_speed(int percent);
 #endif

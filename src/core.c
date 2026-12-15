@@ -291,7 +291,7 @@ static int joy(unsigned id)
 static struct retro_variable option_defs[] = {
   { "tama_keep_time", "Keep time running while closed; enabled|disabled" },
   { "tama_lcd_palette", "Classic LCD colours; Greenish|Grey|White|Inverted" },
-  { "tama_link", "Link a second console (Paradise / My Lab prongs, Connection infrared; restart content); disabled|enabled" },
+  { "tama_link", "Link a second console (Paradise / My Lab prongs, infrared, 4U NFC, Smart sound; restart content); disabled|enabled" },
   { NULL, NULL },
 };
 

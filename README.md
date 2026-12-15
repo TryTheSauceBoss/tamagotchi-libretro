@@ -53,6 +53,8 @@ RetroArch/
     ├── <partner rom>.colsav                (a linked iD / iD L / P's / 4U's own save)
     ├── <rom name>.link.colsav              (the same, when both are the same ROM)
     ├── <partner rom>.mtsav                 (a linked Meets / On's own save)
+    ├── <partner rom>.smsav                 (a linked Smart's own save)
+    ├── <rom name>.link.smsav               (the same, when both are the same ROM)
     ├── <rom name>.link.mtsav               (the same, when both are the same ROM)
     └── <rom name>.link.cnv                 (a linked Connection, when both are the same ROM)
 
@@ -86,7 +88,7 @@ containing the 8 hex digits, e.g. `5aaf34fb`.
 The dumps carry a "low battery" flag from when they were read; the core clears
 it, as if you put a fresh battery in.
 
-## Linking two consoles (Paradise playdates, gifts, My Lab, Connection, colour and Meets / On infrared)
+## Linking two consoles (Paradise playdates, gifts, My Lab, Connection, colour and Meets / On infrared, Smart sound)
 
 The core can run a second Paradise or a My Lab next to the first, with their
 prongs connected, so playdates (and breeding), gifts and downloads work like
@@ -184,6 +186,16 @@ GREETING or 4U LINK (LINKGAME, PHOTO...) and OK/GO. Tested: GREETING (both
 get FRIENDS UPDATED!) and LINKGAME, where one pet visits the other's screen
 for the game. Sick pets can't connect. Touch spots and the phone app aren't
 there.
+
+**Smart** links by sound, like two toys held next to each other: put the
+other Smart's dump in `system/tamagotchi/link/` and turn the option on, the
+same way. Both screens show side by side; Select switches which one your
+touches go to (its bar lights up). On each, open the menu, d-pad up, then
+CONNECTION > TAMAGOTCHI SMART. Press LISTEN on one, then within a second or
+two SPEAK on the other. SEARCHING turns into CONNECTING, the bar fills slowly
+(the toys whistle at 17-18 kHz, about a minute for the whole visit) and then
+one pet visits the other. The pets must be awake. The partner's save is
+`saves/<partner rom>.smsav` (`<rom name>.link.smsav` for the same dump).
 
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can

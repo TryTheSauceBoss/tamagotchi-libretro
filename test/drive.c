@@ -35,7 +35,7 @@ static bool env(unsigned cmd, void *data)
 static void video(const void *d, unsigned w, unsigned h, size_t p) { if (d) { FB = d; W = w; H = h; PITCH = p; } }
 static size_t audio(const int16_t *d, size_t n) { (void)d; return n; }
 static void poll_(void) {}
-static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id) { (void)port; (void)dev; (void)idx; return id < 16 ? pressed[id] : 0; }
+static int16_t state(unsigned port, unsigned dev, unsigned idx, unsigned id) { (void)port; (void)idx; return (dev == 1 && id < 16) ? pressed[id] : 0; } /* joypad only */
 static int bid(const char *s)
 {
   static const char *n[] = {"B","Y","SEL","START","U","D","LEFT","RIGHT","A","X","L","R"};

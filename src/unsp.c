@@ -35,7 +35,11 @@
 #define BIT(x, n) (((x) >> (n)) & 1)
 #define SWAP32(a, b) do { uint32_t t_ = (a); (a) = (b); (b) = t_; } while (0)
 #define UNSP_FATAL(...) do { U->bad_op++; } while (0)
+#ifdef UNSP_DEBUG
+#define unimplemented_opcode(U, op, ...) do { (U)->bad_op++; if ((U)->bad_op < 50) fprintf(stderr, "UNIMPL %04X at %06X\n", (unsigned)(op), (unsigned)UNSP_LPC); } while (0)
+#else
 #define unimplemented_opcode(U, ...) do { (U)->bad_op++; } while (0)
+#endif
 
 static int countl_one16(uint16_t v) { int n = 0; while (n < 16 && (v & (0x8000 >> n))) n++; return n; }
 static int countl_zero16(uint16_t v) { int n = 0; while (n < 16 && !(v & (0x8000 >> n))) n++; return n; }
@@ -56,6 +60,7 @@ static uint16_t pop(unsp_t *U, uint32_t *reg);
 static inline void trigger_fiq(unsp_t *U);
 static inline void trigger_irq(unsp_t *U, int line);
 static void check_irqs(unsp_t *U);
+static void execute_muls(unsp_t *U, const uint16_t rd, const uint16_t rs, const uint16_t size, int rd_signed);
 static inline void execute_one(unsp_t *U, const uint16_t op);
 static uint16_t get_ds(unsp_t *U);
 static void set_ds(unsp_t *U, uint16_t ds);
@@ -126,13 +131,17 @@ static inline void trigger_fiq(unsp_t *U)
 
 	push(U, U->m_r[REG_PC], &U->m_r[REG_SP]);
 	push(U, U->m_r[REG_SR], &U->m_r[REG_SP]);
+	if (U->m_ine) /* RETI pops FR in nested mode, for the FIQ too */
+		push(U, get_fr(U), &U->m_r[REG_SP]);
 	U->m_r[REG_PC] = U->vec ? U->vec(U->user, 0x06) : read16(U, U->vectorbase + 0x06);
 	U->m_r[REG_SR] = 0;
 }
 
 static inline void trigger_irq(unsp_t *U, int line)
 {
-	if ((U->m_ine == 0 && U->m_irq == 1) || U->m_pri <= line || !U->m_enable_irq)
+	/* nothing interrupts the FIQ handler: an IRQ taken there would also make
+	   its own RETI end the FIQ (RETI ends the FIQ first) */
+	if (U->m_fiq || (U->m_ine == 0 && U->m_irq == 1) || U->m_pri <= line || !U->m_enable_irq)
 		return;
 
 	
@@ -168,9 +177,20 @@ static void check_irqs(unsp_t *U)
 	}
 
 	if (highest_irq == UNSP_FIQ_LINE)
-		trigger_fiq(U);
-	else
-		trigger_irq(U, highest_irq - 1);
+	{
+		if (U->m_enable_fiq && !U->m_fiq)
+		{
+			trigger_fiq(U);
+			return;
+		}
+		/* a masked FIQ must not hold off the IRQs */
+		highest_irq = -1;
+		for (int i = 1; i <= 8; i++)
+			if (BIT(U->m_sirq, i)) { highest_irq = i; break; }
+		if (highest_irq < 0)
+			return;
+	}
+	trigger_irq(U, highest_irq - 1);
 }
 
 static inline void execute_one(unsp_t *U, const uint16_t op)
@@ -1271,8 +1291,10 @@ static inline void execute_fxxx_010_group(unsp_t *U, uint16_t op)
 	// MULS    1 1 1 1*  r r r 0*  1 0*s s   s r r r    (1* = sign bit, 0* = sign bit 0* = upper size bit)
 
 	// MULS us with upper size bit not set
-
-	unimplemented_opcode(U, op);
+	{
+		const uint16_t size = ((op >> 3) & 7) ? ((op >> 3) & 7) : 16;
+		execute_muls(U, (op >> 9) & 7, op & 7, size, 0);
+	}
 	return;
 }
 
@@ -1293,9 +1315,7 @@ static inline void execute_fxxx_011_group(unsp_t *U, uint16_t op)
 	// MULS    1 1 1 1*  r r r 0*  1 1*s s   s r r r    (1* = sign bit, 0* = sign bit 1* = upper size bit)
 
 	// MULS us with upper size bit set
-
-	unimplemented_opcode(U, op);
-
+	execute_muls(U, (op >> 9) & 7, op & 7, ((op >> 3) & 7) + 8, 0);
 	return;
 }
 
@@ -1330,29 +1350,21 @@ static inline void execute_fxxx_100_group(unsp_t *U, uint16_t op)
 	return;
 }
 
+/* one non-restoring division step of MR (R4:R3) by R2: the partial
+   remainder lives in R4 with AQ as its sign, quotient bits shift into R3.
+   (MAME's version kept its own state across calls and never wrote R4.) */
 static void execute_divq(unsp_t *U, uint16_t op)
 {
-	if (U->m_divq_bit == UINT_MAX)
-	{
-		U->m_divq_bit = 15;
-		U->m_divq_dividend = (U->m_r[REG_R4] << 16) | U->m_r[REG_R3];
-		U->m_divq_divisor = U->m_r[REG_R2];
-		U->m_divq_a = 0;
-	}
-	U->m_aq = BIT(U->m_divq_a, 31);
-	if (U->m_aq)
-	{
-		U->m_divq_a += U->m_divq_a + BIT(U->m_divq_dividend, 15) + U->m_divq_divisor;
-	}
-	else
-	{
-		U->m_divq_a += U->m_divq_a + BIT(U->m_divq_dividend, 15) - U->m_divq_divisor;
-	}
-	U->m_divq_dividend <<= 1;
-	U->m_divq_dividend++;
-	U->m_divq_dividend ^= BIT(U->m_divq_a, 31);
-	U->m_r[REG_R3] = (uint16_t)U->m_divq_dividend;
-	U->m_divq_bit--;
+	int32_t p = U->m_aq ? (int32_t)(U->m_r[REG_R4] & 0xffff) - 0x10000 : (int32_t)(U->m_r[REG_R4] & 0xffff);
+	uint32_t q = U->m_r[REG_R3] & 0xffff, d = U->m_r[REG_R2] & 0xffff;
+	(void)op;
+	p = p * 2 + (int32_t)(q >> 15);
+	q = (q << 1) & 0xffff;
+	p = U->m_aq ? p + (int32_t)d : p - (int32_t)d;
+	U->m_aq = p < 0;
+	if (!U->m_aq) q |= 1;
+	U->m_r[REG_R4] = (uint32_t)p & 0xffff;
+	U->m_r[REG_R3] = q;
 }
 
 static int op_is_divq(unsp_t *U, const uint16_t op)
@@ -1580,6 +1592,13 @@ static inline void execute_fxxx_110_group(unsp_t *U, uint16_t op)
 
 static void execute_muls_ss(unsp_t *U, const uint16_t rd, const uint16_t rs, const uint16_t size)
 {
+	execute_muls(U, rd, rs, size, 1);
+}
+
+/* MULS: sum of size products of [Rd++] and [Rs++] into R4:R3.  [Rs] is
+   signed; [Rd] is signed for MULS ss and unsigned for MULS us. */
+static void execute_muls(unsp_t *U, const uint16_t rd, const uint16_t rs, const uint16_t size, int rd_signed)
+{
 	const uint32_t rdv = U->m_r[rd];
 	const uint32_t rsv = U->m_r[rs];
 	int64_t lres = 0;
@@ -1588,16 +1607,8 @@ static void execute_muls_ss(unsp_t *U, const uint16_t rd, const uint16_t rs, con
 	{
 		values[i] = read16(U, rdv + i);
 		const uint16_t rhs = read16(U, rsv + i);
-		uint32_t tres = values[i] * rhs;
-		if (values[i] & 0x8000)
-		{
-			tres -= rhs << 16;
-		}
-		if (rhs & 0x8000)
-		{
-			tres -= values[i] << 16;
-		}
-		lres += (int64_t)(int32_t)tres;
+		const int64_t a = rd_signed ? (int64_t)(int16_t)values[i] : (int64_t)values[i];
+		lres += a * (int16_t)rhs;
 	}
 	U->m_sb = 0;
 	if (U->m_fir_move)
@@ -2001,16 +2012,22 @@ void unsp_set_irq(unsp_t *U, int line, int state)
 
 uint32_t unsp_pc(const unsp_t *U) { return UNSP_LPC; }
 
+static int unsp_speed = 100;
+void unsp_set_speed(int percent) { unsp_speed = percent > 0 ? percent : 100; }
+
 int unsp_run(unsp_t *U, int cycles)
 {
-  U->m_icount = cycles;
+  /* cycles stays current after every instruction, so I/O reads see the time */
+  const uint64_t base = U->cycles;
+  const int sp = unsp_speed, budget = cycles * sp / 100;
+  U->m_icount = budget;
   while (U->m_icount >= 0) {
     const uint32_t op = read16(U, UNSP_LPC);
     if (U->trace) U->trace(U->user, UNSP_LPC);
     add_lpc(U, 1);
     execute_one(U, op);
+    U->cycles = base + (uint64_t)(budget - U->m_icount) * 100 / sp;
     if (op != 0x9a98) check_irqs(U);
   }
-  U->cycles += (uint64_t)(cycles - U->m_icount);
-  return cycles - U->m_icount;
+  return (int)(U->cycles - base);
 }
