@@ -74,7 +74,7 @@ typedef struct {
   uint8_t dirty[NSECT / 8];
 } sm_state_t;
 
-static struct {
+typedef struct {
   sm_state_t s;
   unsp_t cpu;
   ppu_t ppu;
@@ -89,7 +89,20 @@ static struct {
   int16_t snd[8192];
   unsigned snd_w, snd_r;
   uint32_t snd_pos;
-} M;
+  /* microphone (the audio ADC at 0x79B0-0x79BB): one sample per IRQ 1 */
+  uint64_t mic_next;
+  uint16_t mic_flag, mic_val;
+  /* the speaker at the microphone's 8 kHz, for a linked partner to hear */
+  int16_t spk[4096];
+  uint32_t spk_n, mic_n;
+  int32_t spk_acc, spk_cnt;
+  uint32_t spk_frac;
+} sm_machine_t;
+
+/* two consoles when linked: everything works on the selected one */
+static sm_machine_t sm_[2];
+static int sm_cur, sm_linked;
+#define M (sm_[sm_cur])
 #define S M.s
 
 static const uint16_t T_CTL[8] = { 0x7A00, 0x7A08, 0x7A10, 0x7A18, 0x7A20, 0x7A21, 0x78E0, 0x78E8 };
@@ -199,7 +212,12 @@ static void tb_run(void)
 /* it, 0x40 flags (0 seconds, 1 alarm, 3 half seconds), 0x50 enables, RAM    */
 /* from 0x90.  Its interrupt arrives on IRQ 7 (INT_Status2 bit 1).           */
 
-static int64_t host_secs(void) { return M.wall_base + (int64_t)((M.cpu.cycles - M.wall_cyc) / CLK); }
+#ifdef SM_DEBUG
+static int64_t host_shift(void) { static int64_t v = -1; if (v < 0) v = getenv("SM_SHIFT") ? atoll(getenv("SM_SHIFT")) : 0; return v; }
+#else
+#define host_shift() 0
+#endif
+static int64_t host_secs(void) { return M.wall_base + host_shift() + (int64_t)((M.cpu.cycles - M.wall_cyc) / CLK); }
 
 static uint64_t rtc_count(void)
 {
@@ -263,6 +281,23 @@ void sm_set_wall(int64_t local_epoch)
 /* ------------------------------------------------------------------------- */
 /* interrupts (IRQ lines as the firmware's handlers expect them)              */
 
+/* The audio ADC hands the firmware one microphone sample at a time: IRQ 1
+   (INT_Status2 bit 0) with the sample in 0x79B4, cleared through 0x79B3 bit
+   15.  It runs while 0x79B1 bit 0 is set, at 8 kHz (timer F's rate). */
+#define MIC_RATE 8000u
+static int16_t mic_input(void);
+
+static void mic_run(void)
+{
+  if (!(S.io[0x9B1] & 1)) { M.mic_next = 0; return; }
+  if (!M.mic_next) M.mic_next = M.cpu.cycles + CLK / MIC_RATE;
+  while (M.cpu.cycles >= M.mic_next) {
+    M.mic_val = (uint16_t)mic_input();
+    M.mic_flag = 1;
+    M.mic_next += CLK / MIC_RATE;
+  }
+}
+
 static void irq_update(void)
 {
   int tb01 = ((S.tbctl[0] & 0xC000) == 0xC000) || ((S.tbctl[1] & 0xC000) == 0xC000);
@@ -270,6 +305,7 @@ static void irq_update(void)
   if (S.cts_done && M.cpu.cycles >= S.cts_done) { S.cts_done = 0; S.cts_flag = 1; }
   for (n = 0; n < 8; n++)
     if ((S.tctl[n] & 0xC000) == 0xC000) tm = 1;
+  unsp_set_irq(&M.cpu, UNSP_IRQ1_LINE, M.mic_flag);
   unsp_set_irq(&M.cpu, UNSP_IRQ4_LINE, tm || S.spu.beat_irq);
   unsp_set_irq(&M.cpu, UNSP_IRQ5_LINE, (S.vstat & S.io[0x062]) != 0);
   unsp_set_irq(&M.cpu, UNSP_IRQ6_LINE, tb2 || S.cts_flag);
@@ -414,8 +450,10 @@ static uint16_t io_read_(uint32_t a)
   case 0x7868:                                              /* home button, active low */
   case 0x786E: return S.home ? (v & ~4) : (v | 4);
   case 0x7870: return (M.cpu.cycles - S.spi0_t > 2000) ? (v | 0x1000) : (v & ~0x1000);
+  case 0x79B4: return M.mic_val;
+  case 0x79B3: return (uint16_t)(v | (M.mic_flag ? 0x8000 : 0));
   case 0x78A1: {
-    uint16_t r = 0;
+    uint16_t r = M.mic_flag ? 1 : 0;
     for (n = 0; n < 3; n++) if (S.tbctl[n] & 0x8000) r |= (uint16_t)(0x100 << n);
     if (S.cts_flag) r |= 0x80;
     if (S.rtc[0x40] & S.rtc[0x50]) r |= 2;
@@ -457,6 +495,7 @@ static void io_write(uint32_t a, uint16_t v)
     return;
   case 0x7050: if (v & 1) S.tft_kick = 1; return; /* LCD transfer started */
   case 0x78A0: S.io[0x8A0] = (uint16_t)(old & ~v); return; /* INT status: write 1 to clear */
+  case 0x79B3: if (v & 0x8000) M.mic_flag = 0; S.io[0x9B3] = (uint16_t)(v & 0x7fff); return;
   case 0x78AB: S.io[0x8AB] = (uint16_t)(old & ~v); return; /* key-change wake flags */
   case 0x7810: S.bank = v; return;
   case 0x7B41: spifc_cmd(v); return;
@@ -648,7 +687,56 @@ void sm_deinit(void)
   free(M.flash);
   free(M.rom);
   M.flash = M.rom = NULL;
+  if (sm_cur == 0) {
+    /* the main console going away takes the partner with it */
+    sm_cur = 1;
+    free(M.flash);
+    free(M.rom);
+    M.flash = M.rom = NULL;
+    sm_cur = 0;
+    sm_linked = 0;
+  }
 }
+
+void sm_select(int which) { sm_cur = which ? 1 : 0; }
+
+int sm_partner_init(const uint8_t *data, size_t len)
+{
+  int ok;
+  sm_cur = 1;
+  free(M.flash);
+  free(M.rom);
+  memset(&sm_[1], 0, sizeof(sm_[1]));
+  {
+    size_t start = image_start(data, len);
+    ok = start != (size_t)-1;
+    if (ok) {
+      M.flash = (uint8_t *)malloc(len);
+      M.rom = (uint8_t *)malloc(len);
+      ok = M.flash && M.rom;
+    }
+    if (ok) {
+      memset(M.flash, 0xFF, len);
+      memcpy(M.flash, data + start, len - start);
+      memcpy(M.rom, M.flash, len);
+      M.flen = len;
+      M.wall_base = sm_[0].wall_base;
+      sm_reset();
+    }
+  }
+  sm_cur = 0;
+  return ok;
+}
+
+void sm_link_start(void)
+{
+  sm_linked = sm_[0].flash && sm_[1].flash;
+  sm_[0].mic_n = sm_[1].mic_n = 0;
+  sm_[0].spk_n = sm_[1].spk_n = 0;
+}
+
+void sm_link_stop(void) { sm_linked = 0; }
+int sm_is_linked(void) { return sm_linked; }
 
 void sm_set_input(unsigned touch, int home)
 {
@@ -690,6 +778,24 @@ static void spu_run(void)
   while (M.cpu.cycles >= spu_next()) {
     int16_t v = spu_tick(&S.spu, spu_rd);
     S.spu_n++;
+#ifdef SM_DEBUG
+    {
+      static FILE *f;
+      static int tried;
+      if (!tried) { tried = 1; if (getenv("SM_SPKRAW")) f = fopen(getenv("SM_SPKRAW"), "wb"); }
+      if (f) fwrite(&v, 2, 1, f);
+    }
+#endif
+    /* 70312.5 Hz -> 8 kHz for the partner's microphone */
+    M.spk_acc += v;
+    M.spk_cnt++;
+    M.spk_frac += 8000u * 2u;
+    if (M.spk_frac >= 140625u) {
+      M.spk_frac -= 140625u;
+      M.spk[M.spk_n & 4095] = (int16_t)(M.spk_acc / M.spk_cnt);
+      M.spk_n++;
+      M.spk_acc = M.spk_cnt = 0;
+    }
     if (((M.snd_w + 1) & 8191) != M.snd_r) {
       M.snd[M.snd_w] = v;
       M.snd_w = (M.snd_w + 1) & 8191;
@@ -714,6 +820,7 @@ void sm_run_frame(void)
     spu_run();
     timers_run();
     tb_run();
+    mic_run();
     if (M.cpu.cycles >= rtc_next()) rtc_run();
     irq_update();
     if (S.halted) {
@@ -724,6 +831,7 @@ void sm_run_frame(void)
       if (S.tbnext[1] && (S.tbctl[1] & 0x6000) == 0x6000 && S.tbnext[1] < t) t = S.tbnext[1];
       if (S.tbnext[2] && (S.tbctl[2] & 0x6000) == 0x6000 && S.tbnext[2] < t) t = S.tbnext[2];
       if (S.cts_done && S.cts_done < t) t = S.cts_done;
+      if (M.mic_next && M.mic_next < t) t = M.mic_next;
       if (rtc_next() < t) t = rtc_next();
       if (spu_next() < t) t = spu_next();
       if (t > end) t = end;
@@ -735,6 +843,44 @@ void sm_run_frame(void)
   }
   S.next_vb += VB_CYC;
   vblank();
+#ifdef SM_DEBUG
+  if (getenv("SMLINK")) {
+    static uint32_t fr[2];
+    if (++fr[sm_cur] % 60 == 0) {
+      int32_t e = 0; uint32_t k;
+      for (k = 0; k < 400; k++) { int v = M.spk[(M.spk_n - 1 - k) & 4095]; e += v < 0 ? -v : v; }
+      fprintf(stderr, "SM%d f=%u spk_n=%u mic_n=%u spk=%d mic_on=%d val=%04X off=%d\n", sm_cur, fr[sm_cur], M.spk_n, M.mic_n, e / 400, S.io[0x9B1] & 1, M.mic_val, S.off);
+    }
+  }
+#endif
+}
+
+/* what the microphone hears: the partner's speaker when linked (later),
+   otherwise silence; a debug build can play a raw 8 kHz s16 file into it */
+static int16_t mic_input(void)
+{
+#ifdef SM_DEBUG
+  static FILE *f;
+  static int tried;
+  int16_t v;
+  if (!tried) { tried = 1; if (getenv("SM_MICRAW")) f = fopen(getenv("SM_MICRAW"), "rb"); }
+  if (f && fread(&v, 2, 1, f) == 1) return v;
+  if (getenv("SM_MICNOISE")) return (int16_t)((rand() & 0x3ff) - 0x200 + atoi(getenv("SM_MICNOISE")));
+#endif
+  if (sm_linked) {
+    /* the partner's speaker, a frame behind so it has always been produced */
+    sm_machine_t *o = &sm_[sm_cur ^ 1];
+    uint32_t want = M.mic_n++;
+    int32_t v;
+    if (want + 200 > o->spk_n || want + 4000 < o->spk_n) {
+      M.mic_n = o->spk_n > 200 ? o->spk_n - 200 : 0; /* resync */
+      want = M.mic_n++;
+    }
+    if (want >= o->spk_n) return 0;
+    v = o->spk[want & 4095] * 4; /* held against the other's speaker */
+    return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+  }
+  return 0;
 }
 
 const uint16_t *sm_frame(void) { return M.fb; }

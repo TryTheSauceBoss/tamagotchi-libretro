@@ -100,6 +100,13 @@ int main(int argc, char **argv)
       }
       free(mem);
     }
+    else if (!strcmp(a, "smstate") || !strcmp(a, "smsave")) {
+      /* smstate N FILE / smsave N FILE: load/save Smart console N's state */
+      int (*f)(int, const char *, int) = (int (*)(int, const char *, int))dlsym(h, "retro_tama_test_smstate");
+      char fn[256] = "";
+      sscanf(line, "%*s %*s %255s", fn);
+      if (!f || !f(atoi(b), fn, !strcmp(a, "smsave"))) fprintf(stderr, "%s %s failed\n", a, fn);
+    }
     else if (!strcmp(a, "costate") || !strcmp(a, "cosave")) {
       /* costate N FILE / cosave N FILE: load/save colour console N's state */
       int (*f)(int, const char *, int) = (int (*)(int, const char *, int))dlsym(h, "retro_tama_test_costate");
