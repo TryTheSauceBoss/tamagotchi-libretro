@@ -41,7 +41,7 @@ int pn_log_id;
 
 static const uint8_t defaults[64] = {
   [R_COMMAND] = 0x20, [R_COMIEN] = 0x80, [R_COMIRQ] = 0x14, [R_STATUS1] = 0x21,
-  [R_WATERLEVEL] = 0x08, [R_CONTROL] = 0x10, [R_COLL] = 0xA0, [R_MODE] = 0x3B,
+  [R_WATERLEVEL] = 0x08, [R_CONTROL] = 0x00, [R_COLL] = 0xA0, [R_MODE] = 0x3B,
   [R_TXCONTROL] = 0x80, [R_TXSEL] = 0x10, [R_RXSEL] = 0x84, [R_RXTHRESH] = 0x84,
   [R_DEMOD] = 0x4D, [R_MIFNFC] = 0x62, [R_SERIALSPEED] = 0xEB, [R_CRCH] = 0xFF, [R_CRCL] = 0xFF,
   [0x23] = 0x88, [0x24] = 0x26, [0x25] = 0x87, [0x26] = 0x48, [0x27] = 0x88,
@@ -186,7 +186,7 @@ static void run_command(pn512_t *p, uint8_t cmd)
     command_done(p);
     break;
   case 0x2: /* GenerateRandomID */
-    { int i; for (i = 0; i < 10; i++) p->rid[i] = getenv("PNRID") ? (uint8_t)atoi(getenv("PNRID")) : (uint8_t)rand(); }
+    { int i; for (i = 0; i < 10; i++) p->rid[i] = (uint8_t)rand(); }
     command_done(p);
     break;
   case 0x3: /* CalcCRC */
@@ -209,8 +209,9 @@ static void run_command(pn512_t *p, uint8_t cmd)
   case 0x8: /* Receive */
     p->state = PN_RX_WAIT;
     break;
-  case 0xC: /* Transceive: sends when StartSend is set */
-    p->state = PN_TX_WAIT;
+  case 0xC: /* Transceive: an initiator sends when StartSend is set; a target
+               (ControlReg Initiator clear) listens first */
+    p->state = (p->reg[R_CONTROL] & 0x10) ? PN_TX_WAIT : PN_RX_WAIT;
     if (p->reg[R_BITFRAMING] & 0x80) {
       transmit(p);
       p->state = PN_RX_WAIT;
@@ -391,17 +392,6 @@ void pn_rx_frame(pn512_t *p, const pn_frame_t *f)
 
 void pn_ext_field(pn512_t *p, int on)
 {
-  {
-    /* debug: PNEXTRF=ms puts an outside field on for that long, then off */
-    static long fake = -2;
-    static uint64_t t0;
-    if (fake == -2) fake = getenv("PNEXTRF") ? atol(getenv("PNEXTRF")) : -1;
-    if (fake > 0) {
-      if (!t0) t0 = p->clock + 1;
-      if (p->clock - t0 < (uint64_t)fake * 13560) on = 1;
-      else { fake = -1; LOG("PN fake field off\n"); }
-    }
-  }
   if (on == p->ext_rf)
     return;
   p->ext_rf = (uint8_t)on;

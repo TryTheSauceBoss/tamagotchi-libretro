@@ -165,7 +165,7 @@ static void irq_check(void)
   if (best >= 0) {
     int took = s33_interrupt(&s.cpu, SRC[best].vec, bl);
 #ifdef CO_DEBUG
-    if (getenv("CO_IRQLOG") && (SRC[best].vec < 22 || (SRC[best].vec >= 60 && SRC[best].vec <= 62)))
+    if (getenv("CO_IRQLOG") && (SRC[best].vec < 22 || (SRC[best].vec >= 60 && SRC[best].vec <= 64)))
       fprintf(stderr, "irq %u took=%d psr=%X pc=%07X c%d t=%.2f\n", SRC[best].vec, took, s.cpu.psr, s.cpu.pc, cur, (double)s.now / CO_FCLK);
 #else
     (void)took;
@@ -769,10 +769,17 @@ static void sif_rx(uint8_t v)
   if (sif_log > 0) fprintf(stderr, "SIF %d rx %02X t=%.4f en276=%02X pri269=%02X fl286=%02X psr=%X mode=%02X\n", cur, v, (double)link_time() / CO_FCLK, s.io[0x276], s.io[0x269], s.io[0x286], s.cpu.psr, s.io[0xB13]);
 }
 
+static void bus_wr8(void *u, uint32_t a, uint8_t v);
 static void nfc_advance(void)
 {
   pn_log_id = cur;
 #ifdef CO_DEBUG
+  {
+    /* CO_POKE=addr:val keeps a RAM byte at a value (tests only) */
+    static long pa = -2, pv;
+    if (pa == -2) { const char *e = getenv("CO_POKE"); pa = e ? strtol(e, NULL, 16) : -1; if (e && strchr(e, ':')) pv = strtol(strchr(e, ':') + 1, NULL, 16); }
+    if (pa >= 0) bus_wr8(NULL, (uint32_t)pa, (uint8_t)pv);
+  }
   {
     static double every = -2, next[2];
     if (every == -2) every = getenv("PNPCS") ? atof(getenv("PNPCS")) : -1;
@@ -824,12 +831,27 @@ static void nfc_advance(void)
     }
     was[cur] = (uint8_t)a;
   }
-  if (pn_due_[cur] && s.now >= pn_due_[cur]) {
+  /* the next answer byte waits until the last one was read: the real chip's
+     bytes come slowly enough that the 4U never overruns */
+#ifdef CO_DEBUG
+  if (getenv("PNLOG") && pn_due_[cur] && s.now >= pn_due_[cur] + 200000) {
+    fprintf(stderr, "%d PN stall B12=%02X B13=%02X on=%d oh=%d t=%.4f\n", cur, s.io[0xB12], s.io[0xB13], pn_[cur].on, pn_[cur].oh, (double)link_time() / CO_FCLK);
+    pn_due_[cur] = s.now;
+  }
+#endif
+  if (pn_due_[cur] && s.now >= pn_due_[cur] && !(s.io[0xB12] & 1)) {
     if (pn_uart_out(&pn_[cur], &b)) {
+#ifdef CO_DEBUG
+      if (getenv("PNPC")) fprintf(stderr, "%d REPLY %02X B13=%02X t=%.4f\n", cur, b, s.io[0xB13], (double)link_time() / CO_FCLK);
+#endif
       sif_rx(b);
       pn_due_[cur] = s.now + PN_REPLY;
-    } else
+    } else {
+#ifdef CO_DEBUG
+      if (getenv("PNPC")) fprintf(stderr, "%d REPLY none on=%d oh=%d\n", cur, pn_[cur].on, pn_[cur].oh);
+#endif
       pn_due_[cur] = 0;
+    }
   }
 }
 
@@ -1022,8 +1044,21 @@ static void io_write(uint32_t o, uint32_t v, int size)
   }
   for (i = 0; i < size; i++)
     s.io[o + i] = (uint8_t)(v >> (8 * i));
+  if (o >= 0x780 && o < 0x7B0 && ((o - 0x780) & 7) == 6 && (v & 2))
+    set_ioh(o - 2, 0); /* counter reset */
   if (o == 0x544 && (v & 2)) {
-    /* A/D conversion (battery check): a healthy reading, done at once */
+    /* A/D conversion (battery check): a healthy reading, ready a few
+       microseconds later; the 4U halts after starting one and wants the
+       interrupt to wake it */
+    set_ioh(0x540, 0x3A0);
+    set_ioh(0x548, 0x3A0);
+    l27_adc_due = s.now + 256;
+  }
+}
+
+static void adc_done(void)
+{
+  {
 #ifdef CO_DEBUG
     { const char *e = getenv("CO_ADV"); unsigned av = e ? (unsigned)strtol(e, NULL, 16) : 0x3A0u, bv = getenv("CO_ADV2") ? (unsigned)strtol(getenv("CO_ADV2"), NULL, 16) : av;
     set_ioh(0x540, av); set_ioh(0x548, bv); }
@@ -1033,11 +1068,9 @@ static void io_write(uint32_t o, uint32_t v, int size)
 #endif
     irq_raise(7, 1);
 #ifdef CO_DEBUG
-    if (getenv("CO_ADLOG")) fprintf(stderr, "AD start 26A=%02X 277=%02X 287=%02X psr=%X\n", s.io[0x26A], s.io[0x277], s.io[0x287], s.cpu.psr);
+    if (getenv("CO_ADLOG")) fprintf(stderr, "AD done 26A=%02X 277=%02X 287=%02X psr=%X\n", s.io[0x26A], s.io[0x277], s.io[0x287], s.cpu.psr);
 #endif
   }
-  if (o >= 0x780 && o < 0x7B0 && ((o - 0x780) & 7) == 6 && (v & 2))
-    set_ioh(o - 2, 0); /* counter reset */
 }
 
 static uint8_t bus_rd8(void *u, uint32_t a)
@@ -1429,6 +1462,10 @@ static uint64_t next_event(void)
   uint64_t n = CO_FCLK - s.rtc_frac, t;
   unsigned i;
   if (l27 && (t = l27_next()) < n) n = t;
+  if (!l27 && l27_adc_due) {
+    t = l27_adc_due > s.now ? l27_adc_due - s.now : 1;
+    if (t < n) n = t;
+  }
   for (i = 0; i < 6; i++) {
     t = t16_next(i);
     if (t && t < n) n = t;
@@ -1511,6 +1548,10 @@ static void co_run_to(uint64_t end)
     }
     s.now += c;
     if (l27) l27_advance(c); else t16_advance(c);
+    if (!l27 && l27_adc_due && s.now >= l27_adc_due) {
+      l27_adc_due = 0;
+      adc_done();
+    }
     snd_advance();
     rtc_advance(c);
     if (!l27) sif_advance();
@@ -1642,11 +1683,11 @@ int co_catching_up(void)
    NFC chip and, when two are linked, the partner and where the link stands.
    States from before that trailer still load. */
 #define ST_ONE (sizeof(co_state_t) + SAVE_AREA)
-#define ST_TAG 0x32505453u /* "STP2" */
+#define ST_TAG 0x33505453u /* "STP3" */
 
 size_t co_state_size(void)
 {
-  size_t n = ST_ONE + 8 + sizeof(pn512_t) + 1;
+  size_t n = ST_ONE + 12 + sizeof(pn512_t) + 1;
   if (co_linked)
     n += ST_ONE + sizeof(pn512_t) + 3 * sizeof(uint64_t) + 2;
   return n;
@@ -1660,10 +1701,11 @@ static void put_one(uint8_t **o, int which)
 
 void co_state_save(uint8_t *out)
 {
-  uint32_t tag = ST_TAG, len = (uint32_t)co_state_size();
+  uint32_t tag = ST_TAG, len = (uint32_t)co_state_size(), pns = (uint32_t)sizeof(pn512_t);
   put_one(&out, 0);
   memcpy(out, &tag, 4); out += 4;
   memcpy(out, &len, 4); out += 4;
+  memcpy(out, &pns, 4); out += 4;
   memcpy(out, &pn_[0], sizeof(pn512_t)); out += sizeof(pn512_t);
   *out++ = nfc_seen_[0];
   if (co_linked) {
@@ -1696,7 +1738,7 @@ static int get_one(const uint8_t **in, int which)
 
 int co_state_load(const uint8_t *in, size_t len)
 {
-  uint32_t tag = 0, n = 0;
+  uint32_t tag = 0, n = 0, pns = 0;
   if (!flash || len < ST_ONE)
     return 0;
   {
@@ -1705,11 +1747,12 @@ int co_state_load(const uint8_t *in, size_t len)
     if (tmp.magic != CO_MAGIC)
       return 0;
   }
-  if (len >= ST_ONE + 8) {
+  if (len >= ST_ONE + 12) {
     memcpy(&tag, in + ST_ONE, 4);
     memcpy(&n, in + ST_ONE + 4, 4);
+    memcpy(&pns, in + ST_ONE + 8, 4);
   }
-  if (tag != ST_TAG || n > len) {
+  if (tag != ST_TAG || n > len || pns != sizeof(pn512_t)) {
     /* an older state: just the console */
     int was = cur;
     cur = 0;
@@ -1720,11 +1763,11 @@ int co_state_load(const uint8_t *in, size_t len)
   }
   if (!get_one(&in, 0))
     return 0;
-  in += 8;
+  in += 12;
   memcpy(&pn_[0], in, sizeof(pn512_t)); in += sizeof(pn512_t);
   nfc_seen_[0] = *in++;
   pn_due_[0] = 0;
-  if (n > ST_ONE + 8 + sizeof(pn512_t) + 1 && co_linked) {
+  if (n > ST_ONE + 12 + sizeof(pn512_t) + 1 && co_linked) {
     if (!get_one(&in, 1))
       return 1;
     memcpy(&pn_[1], in, sizeof(pn512_t)); in += sizeof(pn512_t);

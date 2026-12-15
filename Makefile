@@ -51,8 +51,10 @@ $(TARGET): $(OBJECTS) $(PARADISE_LIB)
 	$(CC) -o $@ $(OBJECTS) $(PARADISE_LIB) $(LDFLAGS) $(LIBS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(OBJECTS:.o=.d)
 
 clean:
-	rm -f $(OBJECTS) $(TARGET)
+	rm -f $(OBJECTS) $(OBJECTS:.o=.d) $(TARGET)
 	cd $(PARADISE_DIR) && $(CARGO) clean

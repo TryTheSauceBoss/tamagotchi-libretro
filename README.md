@@ -16,7 +16,7 @@ picks the right emulator:
 | Tamagotchi Pix (experimental) | 8 MB (`tamapix.zip` / `25q64.u5`) | Capybara's ARM model + this core's Pix board and sprite-engine model (beeps; no camera or touch yet) |
 | Tamagotchi Paradise (all shells), My Lab Tamagotchi | 16 MB flash dump | [Capybara](https://github.com/infinition/capybara) SNC73410 models |
 
-Not supported yet: Uni (its ESP32 firmware is encrypted per device), the Smart's step counter, the 4U's NFC,
+Not supported yet: Uni (its ESP32 firmware is encrypted per device), the Smart's step counter, the 4U's NFC touch spots and phone app,
 and
 Connection versions other than V3 have not been tested (other 512 KB
 Connection dumps with the same chip may work). The core tells you if it can't
@@ -155,6 +155,14 @@ iDL on the P's) and an activity (PLAY, TAKE PHOTO...). Let one of them wait on S
 B on the other: it calls, the one on stand-by answers. Babies, sleeping or
 sick pets can't connect. The m!x can't link yet.
 
+**4U / 4U+** link by NFC: put the other 4U's dump in `system/tamagotchi/link/`
+and turn the option on, the same way. Leave one 4U on its main screen (that
+one answers), and on the other open the touch icon (the second one), then
+GREETING or 4U LINK (LINKGAME, PHOTO...) and OK/GO. Tested: GREETING (both
+get FRIENDS UPDATED!) and LINKGAME, where one pet visits the other's screen
+for the game. Sick pets can't connect. Touch spots and the phone app aren't
+there.
+
 The partner keeps its own save (`saves/<partner rom>.pdzsav`, or
 `<rom name>.link.pdzsav` when it is the same ROM as the main one), so you can
 also load it on its own later. Two consoles take twice the work; the core runs
@@ -210,9 +218,8 @@ to set the date and time (A changes the value, B moves on), then the birthday,
 your user name and, after the egg hatches, the pet's name.
 
 On a fresh 4U / 4U+, the name screen only offers DONE once all 8 letters are
-filled: Y scrolls the letters, B adds one. Press B on DONE, pick OK, then B
-and Y past the "FAILED" screen (that is the 4U looking for an NFC partner,
-which the core doesn't have yet).
+filled: Y scrolls the letters, B adds one. Press B on DONE and pick OK. The
+4U then asks to TOUCH a phone or touch spot: press A to skip it.
 
 A Paradise that wakes from its screen-off sleep takes a few seconds before it
 answers the buttons again, and it does the same after a long time away while

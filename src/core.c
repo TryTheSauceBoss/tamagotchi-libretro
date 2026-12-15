@@ -1681,7 +1681,7 @@ static void colour_link_begin(void)
   g.h = CO_LCD_H + CO_BAR;
   {
     char msg[200];
-    snprintf(msg, sizeof(msg), "Linked with %s by infrared. Select switches which one the buttons control", name);
+    snprintf(msg, sizeof(msg), "Linked with %s (infrared, or NFC between 4Us). Select switches which one the buttons control", name);
     osd(msg, 420);
   }
 }

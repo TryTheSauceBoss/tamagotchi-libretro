@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#define PN_FRAME_MAX 64
+#define PN_FRAME_MAX 280 /* a frame can run past the 64-byte FIFO when the host keeps it fed */
 
 /* a frame on the air, from one PN512 to the other */
 typedef struct {
@@ -18,7 +18,7 @@ typedef struct {
   uint8_t fifo[64];
   uint8_t fn;            /* bytes in the FIFO */
   uint8_t addr, want_data;
-  uint8_t out[8];        /* UART bytes on the way back to the host */
+  uint8_t out[128];      /* UART bytes on the way back to the host */
   uint8_t on, oh;        /* count, read index */
   uint8_t cfg[25];       /* Config command memory (target NFCID, SENS_RES...) */
   uint8_t rid[10];       /* GenerateRandomID's NFCID */
